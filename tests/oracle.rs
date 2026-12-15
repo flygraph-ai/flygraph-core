@@ -1,0 +1,1128 @@
+//! Executable oracle: mechanical translation of `GraphStoreSpec` (Lean 4).
+//!
+//! Lean is the spec of *meaning*. This file is the spec `proptest` can call.
+//! `schema.sql` / `GraphStore` must agree with `Oracle::step`. If they disagree,
+//! SQLite is wrong (unless Lean itself is amended).
+//!
+//! Encoding: newest-first `Vec`s (index 0 = latest append), matching Lean lists.
+//! No rusqlite. No wall clock. No `unwrap` in `step`.
+//!
+//! Frozen choices copied from Lean (do not "improve" them here):
+//! - Live `edge_id` may be re-recorded (latest-wins). Identity is not immutable.
+//! - `"retired"` is an always-active write kind (seed; never retired).
+//! - First node assertion need not use kind `"node"`.
+//! - Brand-new `node_id` + kind `"retired"` is a legal tombstone.
+//! - `ClaimId` is mandatory (wrapper generates UUID v4 when the public API
+//!   passes `None`).
+//! - Extra guards kept: retire-node value must be `None`; `expires_at > recorded_at`.
+//!
+//! Drop this file at `tests/oracle.rs`, or `mod oracle;` from a differential
+//! test. `rustc --test oracle.rs` runs the sharp-case suite with no deps.
+
+#![allow(dead_code)]
+
+use std::fmt;
+
+pub type EventId = i64;
+pub type Timestamp = i64;
+pub type NodeId = String;
+pub type EdgeId = String;
+pub type ClaimId = String;
+pub type Kind = String;
+
+pub const K_RETIRED: &str = "retired";
+pub const K_NODE: &str = "node";
+pub const K_LINK: &str = "link";
+pub const K_LEASE: &str = "lease";
+
+/// Seed kinds in AGENTS.md / Lean declaration order.
+pub const SEED_KINDS: [&str; 4] = [K_RETIRED, K_NODE, K_LINK, K_LEASE];
+
+pub fn is_seed_kind(k: &str) -> bool {
+    SEED_KINDS.contains(&k)
+}
+
+pub fn max_ts(a: Timestamp, b: Timestamp) -> Timestamp {
+    if a <= b {
+        b
+    } else {
+        a
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    InvariantViolation(String),
+    ClaimConflict(String),
+    NotFound(String),
+    Storage(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::InvariantViolation(m) => write!(f, "{m}"),
+            StoreError::ClaimConflict(m) => write!(f, "{m}"),
+            StoreError::NotFound(m) => write!(f, "{m}"),
+            StoreError::Storage(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl StoreError {
+    pub fn prefix(&self) -> &'static str {
+        match self {
+            StoreError::InvariantViolation(_) => "INVARIANT:",
+            StoreError::ClaimConflict(_) => "CONFLICT:",
+            StoreError::NotFound(_) => "NOT_FOUND:",
+            StoreError::Storage(_) => "STORAGE:",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventRow {
+    pub event_id: EventId,
+    pub recorded_at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VocabAction {
+    Add,
+    Retire,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VocabRow {
+    pub event_id: EventId,
+    pub kind: Kind,
+    pub action: VocabAction,
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeRow {
+    pub event_id: EventId,
+    pub node_id: NodeId,
+    pub kind: Kind,
+    pub value: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeRow {
+    pub event_id: EventId,
+    pub edge_id: EdgeId,
+    pub src_node_id: NodeId,
+    pub dst_node_id: NodeId,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimRow {
+    pub event_id: EventId,
+    pub claim_id: ClaimId,
+    pub node_id: NodeId,
+    pub holder: String,
+    pub kind: Kind,
+    pub expires_at: Timestamp,
+}
+
+/// Strictly append-only storage state (newest rows at index 0).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct GraphState {
+    pub events: Vec<EventRow>,
+    pub vocab: Vec<VocabRow>,
+    pub nodes: Vec<NodeRow>,
+    pub edges: Vec<EdgeRow>,
+    pub claims: Vec<ClaimRow>,
+}
+
+/// Active snapshots used by differential tests (Lean view equivalents).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshots {
+    pub vocab_version: u64,
+    pub active_vocabulary: Vec<Kind>,
+    pub active_nodes: Vec<NodeRow>,
+    pub active_edges: Vec<EdgeRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOp {
+    AddKind {
+        kind: Kind,
+    },
+    RetireKind {
+        kind: Kind,
+    },
+    RecordNode {
+        node_id: NodeId,
+        kind: Kind,
+        value: Option<String>,
+    },
+    RecordEdge {
+        edge_id: EdgeId,
+        src: NodeId,
+        dst: NodeId,
+        kind: Kind,
+    },
+    AcquireClaim {
+        node_id: NodeId,
+        holder: String,
+        expires_at: Timestamp,
+        claim_id: ClaimId,
+    },
+    RetireClaim {
+        claim_id: ClaimId,
+    },
+    TransferClaim {
+        old_claim_id: ClaimId,
+        new_holder: String,
+        new_expires_at: Timestamp,
+        new_claim_id: ClaimId,
+    },
+}
+
+impl GraphState {
+    /// Event #1, `V` @ v1. Seed kinds are prepended in reverse declaration order
+    /// so the list head matches Lean (`lease` at index 0).
+    pub fn init(t0: Timestamp) -> Self {
+        let events = vec![EventRow {
+            event_id: 1,
+            recorded_at: t0,
+        }];
+        let vocab: Vec<VocabRow> = SEED_KINDS
+            .iter()
+            .rev()
+            .map(|k| VocabRow {
+                event_id: 1,
+                kind: (*k).to_string(),
+                action: VocabAction::Add,
+                version: 1,
+            })
+            .collect();
+        GraphState {
+            events,
+            vocab,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            claims: Vec::new(),
+        }
+    }
+
+    /// Idempotent `GraphStore::open`: seed Event #1 iff the store is empty.
+    pub fn open_or_init(existing: Option<GraphState>, t0: Timestamp) -> GraphState {
+        match existing {
+            Some(s) => s,
+            None => GraphState::init(t0),
+        }
+    }
+
+    pub fn last_event_id(&self) -> EventId {
+        self.events.first().map(|e| e.event_id).unwrap_or(0)
+    }
+
+    pub fn last_recorded_at(&self) -> Timestamp {
+        self.events.first().map(|e| e.recorded_at).unwrap_or(0)
+    }
+
+    pub fn vocab_version(&self) -> u64 {
+        self.vocab.first().map(|v| v.version).unwrap_or(0)
+    }
+
+    pub fn kind_exists(&self, k: &str) -> bool {
+        self.vocab.iter().any(|v| v.kind == k)
+    }
+
+    pub fn kind_retired(&self, k: &str) -> bool {
+        self.vocab
+            .iter()
+            .any(|v| v.kind == k && v.action == VocabAction::Retire)
+    }
+
+    pub fn kind_active(&self, k: &str) -> bool {
+        self.kind_exists(k) && !self.kind_retired(k)
+    }
+
+    /// `active_vocabulary` view.
+    pub fn active_vocabulary(&self) -> Vec<Kind> {
+        self.vocab
+            .iter()
+            .filter(|v| v.action == VocabAction::Add && !self.kind_retired(&v.kind))
+            .map(|v| v.kind.clone())
+            .collect()
+    }
+
+    pub fn node_exists(&self, nid: &str) -> bool {
+        self.nodes.iter().any(|n| n.node_id == nid)
+    }
+
+    pub fn node_retired(&self, nid: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.node_id == nid && n.kind == K_RETIRED)
+    }
+
+    pub fn node_active(&self, nid: &str) -> bool {
+        self.node_exists(nid) && !self.node_retired(nid)
+    }
+
+    /// Latest-wins per `(node_id, kind)` for non-retired nodes (grandfathers retired kinds).
+    pub fn active_nodes(&self) -> Vec<NodeRow> {
+        let mut seen: Vec<(NodeId, Kind)> = Vec::new();
+        let mut out = Vec::new();
+        for r in &self.nodes {
+            if self.node_retired(&r.node_id) || seen.iter().any(|s| s.0 == r.node_id && s.1 == r.kind)
+            {
+                continue;
+            }
+            seen.push((r.node_id.clone(), r.kind.clone()));
+            out.push(r.clone());
+        }
+        out
+    }
+
+    pub fn edge_exists(&self, eid: &str) -> bool {
+        self.edges.iter().any(|e| e.edge_id == eid)
+    }
+
+    pub fn edge_retired(&self, eid: &str) -> bool {
+        self.edges
+            .iter()
+            .any(|e| e.edge_id == eid && e.kind == K_RETIRED)
+    }
+
+    /// Latest row's endpoints for `eid` (newest-first `find?`).
+    pub fn edge_endpoints(&self, eid: &str) -> Option<(NodeId, NodeId)> {
+        self.edges
+            .iter()
+            .find(|e| e.edge_id == eid)
+            .map(|e| (e.src_node_id.clone(), e.dst_node_id.clone()))
+    }
+
+    /// Latest non-retired edge whose src and dst are both active.
+    pub fn active_edges(&self) -> Vec<EdgeRow> {
+        let mut seen: Vec<EdgeId> = Vec::new();
+        let mut out = Vec::new();
+        for r in &self.edges {
+            if self.edge_retired(&r.edge_id) || seen.iter().any(|s| s == &r.edge_id) {
+                continue;
+            }
+            seen.push(r.edge_id.clone());
+            if self.node_active(&r.src_node_id) && self.node_active(&r.dst_node_id) {
+                out.push(r.clone());
+            }
+        }
+        out
+    }
+
+    pub fn claim_lease(&self, cid: &str) -> Option<&ClaimRow> {
+        self.claims
+            .iter()
+            .find(|c| c.claim_id == cid && c.kind == K_LEASE)
+    }
+
+    pub fn claim_exists(&self, cid: &str) -> bool {
+        self.claims.iter().any(|c| c.claim_id == cid)
+    }
+
+    pub fn claim_retired(&self, cid: &str) -> bool {
+        self.claims
+            .iter()
+            .any(|c| c.claim_id == cid && c.kind == K_RETIRED)
+    }
+
+    /// `active_claims(as_of)`: non-retired `"lease"` rows where `as_of < expires_at`.
+    pub fn active_claims(&self, as_of: Timestamp) -> Vec<ClaimRow> {
+        self.claims
+            .iter()
+            .filter(|c| {
+                c.kind == K_LEASE && !self.claim_retired(&c.claim_id) && as_of < c.expires_at
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn node_has_active_claim(&self, nid: &str, t: Timestamp) -> bool {
+        self.active_claims(t).iter().any(|c| c.node_id == nid)
+    }
+
+    pub fn snapshots(&self) -> Snapshots {
+        Snapshots {
+            vocab_version: self.vocab_version(),
+            active_vocabulary: self.active_vocabulary(),
+            active_nodes: self.active_nodes(),
+            active_edges: self.active_edges(),
+        }
+    }
+
+    fn next_event(&self, now: Timestamp) -> EventRow {
+        EventRow {
+            event_id: self.last_event_id() + 1,
+            recorded_at: max_ts(self.last_recorded_at(), now),
+        }
+    }
+
+    /// Apply `op` at `now`. On success, `self` is replaced by the successor.
+    pub fn apply(&mut self, now: Timestamp, op: WriteOp) -> Result<EventId, StoreError> {
+        let (eid, next) = step(self, now, op)?;
+        *self = next;
+        Ok(eid)
+    }
+}
+
+/// Clamped monotonic event clock: `max(last_recorded_at, now)`.
+pub fn next_event(s: &GraphState, now: Timestamp) -> EventRow {
+    s.next_event(now)
+}
+
+/// The 7 core writes. Lean `step`. One `EventId` per successful op, including transfer.
+pub fn step(
+    s: &GraphState,
+    now: Timestamp,
+    op: WriteOp,
+) -> Result<(EventId, GraphState), StoreError> {
+    let ev = s.next_event(now);
+    match op {
+        WriteOp::AddKind { kind: k } => {
+            if s.kind_retired(&k) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: cannot re-add retired kind".into(),
+                ));
+            }
+            if s.kind_exists(&k) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: kind already exists".into(),
+                ));
+            }
+            let row = VocabRow {
+                event_id: ev.event_id,
+                kind: k,
+                action: VocabAction::Add,
+                version: s.vocab_version() + 1,
+            };
+            let mut next = s.clone();
+            next.events.insert(0, ev.clone());
+            next.vocab.insert(0, row);
+            Ok((ev.event_id, next))
+        }
+        WriteOp::RetireKind { kind: k } => {
+            if is_seed_kind(&k) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: seed kind is permanently locked".into(),
+                ));
+            }
+            if !s.kind_exists(&k) {
+                return Err(StoreError::NotFound("NOT_FOUND: unknown kind".into()));
+            }
+            if s.kind_retired(&k) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: kind already retired".into(),
+                ));
+            }
+            let row = VocabRow {
+                event_id: ev.event_id,
+                kind: k,
+                action: VocabAction::Retire,
+                version: s.vocab_version() + 1,
+            };
+            let mut next = s.clone();
+            next.events.insert(0, ev.clone());
+            next.vocab.insert(0, row);
+            Ok((ev.event_id, next))
+        }
+        WriteOp::RecordNode {
+            node_id: nid,
+            kind: k,
+            value: val,
+        } => {
+            if !s.kind_active(&k) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: kind unknown or retired".into(),
+                ));
+            }
+            if s.node_retired(&nid) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: node is permanently retired".into(),
+                ));
+            }
+            if k == K_RETIRED && val.is_some() {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: node retirement value must be None".into(),
+                ));
+            }
+            let row = NodeRow {
+                event_id: ev.event_id,
+                node_id: nid,
+                kind: k,
+                value: val,
+            };
+            let mut next = s.clone();
+            next.events.insert(0, ev.clone());
+            next.nodes.insert(0, row);
+            Ok((ev.event_id, next))
+        }
+        WriteOp::RecordEdge {
+            edge_id: eid,
+            src,
+            dst,
+            kind: k,
+        } => {
+            if !s.kind_active(&k) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: kind unknown or retired".into(),
+                ));
+            }
+            if s.edge_retired(&eid) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: edge is permanently retired".into(),
+                ));
+            }
+            if !s.node_exists(&src) || !s.node_exists(&dst) {
+                return Err(StoreError::NotFound(
+                    "NOT_FOUND: edge endpoint node does not exist".into(),
+                ));
+            }
+            if s.node_retired(&src) || s.node_retired(&dst) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: edge endpoint node is retired".into(),
+                ));
+            }
+            if k == K_RETIRED {
+                match s.edge_endpoints(&eid) {
+                    None => {
+                        return Err(StoreError::NotFound(
+                            "NOT_FOUND: cannot retire unknown edge".into(),
+                        ));
+                    }
+                    Some((esrc, edst)) => {
+                        if esrc != src || edst != dst {
+                            return Err(StoreError::InvariantViolation(
+                                "INVARIANT: edge retirement endpoints mismatch".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            let row = EdgeRow {
+                event_id: ev.event_id,
+                edge_id: eid,
+                src_node_id: src,
+                dst_node_id: dst,
+                kind: k,
+            };
+            let mut next = s.clone();
+            next.events.insert(0, ev.clone());
+            next.edges.insert(0, row);
+            Ok((ev.event_id, next))
+        }
+        WriteOp::AcquireClaim {
+            node_id: nid,
+            holder,
+            expires_at: exp,
+            claim_id: cid,
+        } => {
+            if !s.node_exists(&nid) {
+                return Err(StoreError::NotFound(
+                    "NOT_FOUND: claim target node does not exist".into(),
+                ));
+            }
+            if s.node_retired(&nid) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: cannot claim retired node".into(),
+                ));
+            }
+            if s.claim_exists(&cid) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: claim_id must be fresh".into(),
+                ));
+            }
+            if exp <= ev.recorded_at {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: expires_at must be > recorded_at".into(),
+                ));
+            }
+            if s.node_has_active_claim(&nid, ev.recorded_at) {
+                return Err(StoreError::ClaimConflict(
+                    "CONFLICT: node already holds an active lease".into(),
+                ));
+            }
+            let row = ClaimRow {
+                event_id: ev.event_id,
+                claim_id: cid,
+                node_id: nid,
+                holder,
+                kind: K_LEASE.to_string(),
+                expires_at: exp,
+            };
+            let mut next = s.clone();
+            next.events.insert(0, ev.clone());
+            next.claims.insert(0, row);
+            Ok((ev.event_id, next))
+        }
+        WriteOp::RetireClaim { claim_id: cid } => {
+            let old = match s.claim_lease(&cid) {
+                None => {
+                    return Err(StoreError::NotFound(
+                        "NOT_FOUND: unknown claim_id".into(),
+                    ));
+                }
+                Some(old) => old.clone(),
+            };
+            if s.claim_retired(&cid) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: claim already retired".into(),
+                ));
+            }
+            let row = ClaimRow {
+                event_id: ev.event_id,
+                claim_id: cid,
+                node_id: old.node_id,
+                holder: old.holder,
+                kind: K_RETIRED.to_string(),
+                expires_at: old.expires_at,
+            };
+            let mut next = s.clone();
+            next.events.insert(0, ev.clone());
+            next.claims.insert(0, row);
+            Ok((ev.event_id, next))
+        }
+        WriteOp::TransferClaim {
+            old_claim_id: old_cid,
+            new_holder,
+            new_expires_at: new_exp,
+            new_claim_id: new_cid,
+        } => {
+            let old = match s.claim_lease(&old_cid) {
+                None => {
+                    return Err(StoreError::NotFound(
+                        "NOT_FOUND: unknown old_claim_id".into(),
+                    ));
+                }
+                Some(old) => old.clone(),
+            };
+            if s.claim_retired(&old_cid) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: old claim already retired".into(),
+                ));
+            }
+            if s.node_retired(&old.node_id) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: target node is retired".into(),
+                ));
+            }
+            if ev.recorded_at >= old.expires_at {
+                return Err(StoreError::ClaimConflict(
+                    "CONFLICT: old claim expired at recorded_at".into(),
+                ));
+            }
+            if s.claim_exists(&new_cid) || new_cid == old_cid {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: new_claim_id must be fresh".into(),
+                ));
+            }
+            if new_exp <= ev.recorded_at {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: new_expires_at must be > recorded_at".into(),
+                ));
+            }
+            let retire_row = ClaimRow {
+                event_id: ev.event_id,
+                claim_id: old_cid,
+                node_id: old.node_id.clone(),
+                holder: old.holder.clone(),
+                kind: K_RETIRED.to_string(),
+                expires_at: old.expires_at,
+            };
+            let acquire_row = ClaimRow {
+                event_id: ev.event_id,
+                claim_id: new_cid,
+                node_id: old.node_id,
+                holder: new_holder,
+                kind: K_LEASE.to_string(),
+                expires_at: new_exp,
+            };
+            let mut next = s.clone();
+            next.events.insert(0, ev.clone());
+            // Lean: acquireRow :: retireRow :: s.claims
+            next.claims.insert(0, retire_row);
+            next.claims.insert(0, acquire_row);
+            Ok((ev.event_id, next))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: Timestamp = 1_000;
+
+    fn ok(s: &mut GraphState, now: Timestamp, op: WriteOp) -> EventId {
+        s.apply(now, op).expect("expected Ok")
+    }
+
+    fn err(s: &GraphState, now: Timestamp, op: WriteOp) -> StoreError {
+        step(s, now, op).expect_err("expected Err")
+    }
+
+    fn node(nid: &str, k: &str, v: Option<&str>) -> WriteOp {
+        WriteOp::RecordNode {
+            node_id: nid.into(),
+            kind: k.into(),
+            value: v.map(|s| s.to_string()),
+        }
+    }
+
+    fn edge(eid: &str, src: &str, dst: &str, k: &str) -> WriteOp {
+        WriteOp::RecordEdge {
+            edge_id: eid.into(),
+            src: src.into(),
+            dst: dst.into(),
+            kind: k.into(),
+        }
+    }
+
+    fn acquire(nid: &str, holder: &str, exp: Timestamp, cid: &str) -> WriteOp {
+        WriteOp::AcquireClaim {
+            node_id: nid.into(),
+            holder: holder.into(),
+            expires_at: exp,
+            claim_id: cid.into(),
+        }
+    }
+
+    #[test]
+    fn init_seeds_event_one_and_four_kinds() {
+        let s = GraphState::init(T0);
+        assert_eq!(s.last_event_id(), 1);
+        assert_eq!(s.last_recorded_at(), T0);
+        assert_eq!(s.vocab_version(), 1);
+        for k in SEED_KINDS {
+            assert!(s.kind_exists(k), "missing seed {k}");
+            assert!(!s.kind_retired(k), "seed {k} retired");
+            assert!(s.kind_active(k));
+        }
+        assert_eq!(
+            s.active_vocabulary(),
+            vec!["lease", "link", "node", "retired"]
+        );
+        assert!(s.active_nodes().is_empty());
+        assert!(s.active_edges().is_empty());
+        assert!(s.active_claims(T0).is_empty());
+    }
+
+    #[test]
+    fn open_idempotent() {
+        let s = GraphState::init(T0);
+        assert_eq!(GraphState::open_or_init(Some(s.clone()), 99_999), s);
+        let fresh = GraphState::open_or_init(None, T0);
+        assert_eq!(fresh, GraphState::init(T0));
+    }
+
+    #[test]
+    fn add_kind_increments_version_duplicate_and_readd_fail() {
+        let mut s = GraphState::init(T0);
+        let e2 = ok(
+            &mut s,
+            T0,
+            WriteOp::AddKind {
+                kind: "ticket".into(),
+            },
+        );
+        assert_eq!(e2, 2);
+        assert_eq!(s.vocab_version(), 2);
+        assert!(s.kind_active("ticket"));
+
+        match err(
+            &s,
+            T0,
+            WriteOp::AddKind {
+                kind: "ticket".into(),
+            },
+        ) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.starts_with("INVARIANT:"));
+                assert!(m.contains("already exists"));
+            }
+            e => panic!("wrong error {e:?}"),
+        }
+
+        ok(
+            &mut s,
+            T0,
+            WriteOp::RetireKind {
+                kind: "ticket".into(),
+            },
+        );
+        assert_eq!(s.vocab_version(), 3);
+        assert!(!s.kind_active("ticket"));
+        assert!(s.kind_exists("ticket"));
+
+        match err(
+            &s,
+            T0,
+            WriteOp::AddKind {
+                kind: "ticket".into(),
+            },
+        ) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("cannot re-add retired kind"));
+            }
+            e => panic!("wrong error {e:?}"),
+        }
+    }
+
+    #[test]
+    fn cannot_retire_seed_kind() {
+        let s = GraphState::init(T0);
+        for k in SEED_KINDS {
+            match err(
+                &s,
+                T0,
+                WriteOp::RetireKind { kind: k.into() },
+            ) {
+                StoreError::InvariantViolation(m) => {
+                    assert!(m.contains("permanently locked"), "{k}: {m}");
+                }
+                e => panic!("{k}: {e:?}"),
+            }
+        }
+        match err(
+            &s,
+            T0,
+            WriteOp::RetireKind {
+                kind: "nope".into(),
+            },
+        ) {
+            StoreError::NotFound(m) => assert!(m.starts_with("NOT_FOUND:")),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn record_node_latest_wins_and_entity_wide_tombstone() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        ok(
+            &mut s,
+            T0,
+            node("n1", "node", Some("ignored-label-value-ok")),
+        );
+        // latest-wins per (n1, node)
+        let active = s.active_nodes();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].value.as_deref(), Some("ignored-label-value-ok"));
+
+        ok(&mut s, T0, node("n1", K_RETIRED, None));
+        assert!(s.node_retired("n1"));
+        assert!(s.active_nodes().is_empty());
+
+        match err(&s, T0, node("n1", K_NODE, None)) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("permanently retired"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn node_retire_value_must_be_none() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        match err(&s, T0, node("n1", K_RETIRED, Some("x"))) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("value must be None"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn grandfathering_retired_kind_stays_on_old_rows() {
+        let mut s = GraphState::init(T0);
+        ok(
+            &mut s,
+            T0,
+            WriteOp::AddKind {
+                kind: "body".into(),
+            },
+        );
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        ok(&mut s, T0, node("n1", "body", Some("hello")));
+        ok(
+            &mut s,
+            T0,
+            WriteOp::RetireKind {
+                kind: "body".into(),
+            },
+        );
+        let bodies: Vec<_> = s
+            .active_nodes()
+            .into_iter()
+            .filter(|r| r.kind == "body")
+            .collect();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].value.as_deref(), Some("hello"));
+        match err(&s, T0, node("n1", "body", Some("nope"))) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("unknown or retired"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn edge_missing_vs_retired_endpoint_and_view_filter() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("a", K_NODE, None));
+        match err(&s, T0, edge("e1", "a", "missing", K_LINK)) {
+            StoreError::NotFound(m) => assert!(m.contains("does not exist")),
+            e => panic!("{e:?}"),
+        }
+        ok(&mut s, T0, node("b", K_NODE, None));
+        ok(&mut s, T0, edge("e1", "a", "b", K_LINK));
+        assert_eq!(s.active_edges().len(), 1);
+
+        ok(&mut s, T0, node("b", K_RETIRED, None));
+        assert!(s.active_edges().is_empty(), "endpoint retire must hide edge");
+        match err(&s, T0, edge("e2", "a", "b", K_LINK)) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("endpoint node is retired"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn edge_retire_must_echo_latest_endpoints() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("a", K_NODE, None));
+        ok(&mut s, T0, node("b", K_NODE, None));
+        ok(&mut s, T0, node("c", K_NODE, None));
+        ok(&mut s, T0, edge("e1", "a", "b", K_LINK));
+        // live re-record (Lean option A): latest endpoints become a->c
+        ok(&mut s, T0, edge("e1", "a", "c", K_LINK));
+        match err(&s, T0, edge("e1", "a", "b", K_RETIRED)) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("endpoints mismatch"));
+            }
+            e => panic!("{e:?}"),
+        }
+        ok(&mut s, T0, edge("e1", "a", "c", K_RETIRED));
+        assert!(s.edge_retired("e1"));
+        assert!(s.active_edges().is_empty());
+        match err(&s, T0, edge("e1", "a", "c", K_LINK)) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("permanently retired"));
+            }
+            e => panic!("{e:?}"),
+        }
+        match err(&s, T0, edge("unknown", "a", "c", K_RETIRED)) {
+            StoreError::NotFound(m) => assert!(m.contains("unknown edge")),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn claim_mutex_and_acquire_after_expiry() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        ok(&mut s, T0, acquire("n1", "alice", T0 + 50, "c1"));
+        match err(&s, T0, acquire("n1", "bob", T0 + 80, "c2")) {
+            StoreError::ClaimConflict(m) => {
+                assert!(m.starts_with("CONFLICT:"));
+            }
+            e => panic!("{e:?}"),
+        }
+        // at recorded_at == T0+50, as_of < expires is false for c1 (exp = T0+50)
+        ok(&mut s, T0 + 50, acquire("n1", "bob", T0 + 80, "c2"));
+        let live = s.active_claims(T0 + 50);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].claim_id, "c2");
+        // Lean mutex is only stated for t >= lastRecordedAt. At a historical
+        // as_of strictly before c2's recorded_at, both un-retired leases still
+        // satisfy `as_of < expires_at`, so the *view* overlaps. That is a
+        // known spec gap, not an oracle bug. SQL should match this view.
+        assert_eq!(s.last_recorded_at(), T0 + 50);
+        assert_eq!(s.active_claims(s.last_recorded_at()).len(), 1);
+        assert_eq!(s.active_claims(T0 + 49).len(), 2);
+    }
+
+    #[test]
+    fn retire_claim_expired_unretired_ok_then_invariant() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        ok(&mut s, T0, acquire("n1", "alice", T0 + 10, "c1"));
+        // clock well past expiry, un-retired
+        let eid = ok(
+            &mut s,
+            T0 + 100,
+            WriteOp::RetireClaim {
+                claim_id: "c1".into(),
+            },
+        );
+        assert_eq!(eid, 4); // events: seed, record_node, acquire, retire
+        match err(
+            &s,
+            T0 + 100,
+            WriteOp::RetireClaim {
+                claim_id: "c1".into(),
+            },
+        ) {
+            StoreError::InvariantViolation(m) => assert!(m.contains("already retired")),
+            e => panic!("{e:?}"),
+        }
+        match err(
+            &s,
+            T0,
+            WriteOp::RetireClaim {
+                claim_id: "nope".into(),
+            },
+        ) {
+            StoreError::NotFound(m) => assert!(m.starts_with("NOT_FOUND:")),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn transfer_one_event_id_two_claim_rows() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        ok(&mut s, T0, acquire("n1", "alice", T0 + 100, "c1"));
+        let before = s.last_event_id();
+        let eid = ok(
+            &mut s,
+            T0 + 1,
+            WriteOp::TransferClaim {
+                old_claim_id: "c1".into(),
+                new_holder: "bob".into(),
+                new_expires_at: T0 + 200,
+                new_claim_id: "c2".into(),
+            },
+        );
+        assert_eq!(eid, before + 1);
+        assert_eq!(s.last_event_id(), eid);
+        assert!(s.claim_retired("c1"));
+        let live = s.active_claims(T0 + 1);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].claim_id, "c2");
+        assert_eq!(live[0].holder, "bob");
+        assert_eq!(live[0].event_id, eid);
+        let retired = s
+            .claims
+            .iter()
+            .find(|c| c.claim_id == "c1" && c.kind == K_RETIRED)
+            .unwrap();
+        assert_eq!(retired.event_id, eid, "retire + acquire share EventId");
+        // newest-first: acquireRow then retireRow
+        assert_eq!(s.claims[0].claim_id, "c2");
+        assert_eq!(s.claims[1].claim_id, "c1");
+        assert_eq!(s.claims[1].kind, K_RETIRED);
+    }
+
+    #[test]
+    fn transfer_expired_is_conflict_not_ok() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        ok(&mut s, T0, acquire("n1", "alice", T0 + 10, "c1"));
+        match err(
+            &s,
+            T0 + 10,
+            WriteOp::TransferClaim {
+                old_claim_id: "c1".into(),
+                new_holder: "bob".into(),
+                new_expires_at: T0 + 100,
+                new_claim_id: "c2".into(),
+            },
+        ) {
+            StoreError::ClaimConflict(m) => {
+                assert!(m.contains("expired at recorded_at"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn transfer_rejects_reused_or_same_claim_id() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        ok(&mut s, T0, acquire("n1", "alice", T0 + 100, "c1"));
+        match err(
+            &s,
+            T0,
+            WriteOp::TransferClaim {
+                old_claim_id: "c1".into(),
+                new_holder: "bob".into(),
+                new_expires_at: T0 + 200,
+                new_claim_id: "c1".into(),
+            },
+        ) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("must be fresh"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn clock_never_goes_backwards() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0 + 50, node("n1", K_NODE, None));
+        assert_eq!(s.last_recorded_at(), T0 + 50);
+        ok(&mut s, 0, node("n1", K_NODE, Some("x"))); // now < last
+        assert_eq!(s.last_recorded_at(), T0 + 50);
+        assert_eq!(s.last_event_id(), 3);
+        assert!(s.events.windows(2).all(|w| w[0].event_id > w[1].event_id));
+        assert!(s
+            .events
+            .windows(2)
+            .all(|w| w[0].recorded_at >= w[1].recorded_at));
+    }
+
+    #[test]
+    fn acquire_already_expired_rejected_and_unknown_node() {
+        let mut s = GraphState::init(T0);
+        match err(&s, T0, acquire("n1", "alice", T0 + 10, "c1")) {
+            StoreError::NotFound(_) => {}
+            e => panic!("{e:?}"),
+        }
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        match err(&s, T0, acquire("n1", "alice", T0, "c1")) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("expires_at must be > recorded_at"));
+            }
+            e => panic!("{e:?}"),
+        }
+        ok(&mut s, T0, node("n1", K_RETIRED, None));
+        match err(&s, T0, acquire("n1", "alice", T0 + 10, "c1")) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("retired node"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn step_is_append_only_and_transfer_does_not_rewrite_tails() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        ok(&mut s, T0, acquire("n1", "alice", T0 + 50, "c1"));
+        let events_tail = s.events.clone();
+        let claims_tail = s.claims.clone();
+        ok(
+            &mut s,
+            T0 + 1,
+            WriteOp::TransferClaim {
+                old_claim_id: "c1".into(),
+                new_holder: "bob".into(),
+                new_expires_at: T0 + 80,
+                new_claim_id: "c2".into(),
+            },
+        );
+        assert_eq!(&s.events[1..], &events_tail[..]);
+        assert_eq!(&s.claims[2..], &claims_tail[..]);
+        assert_eq!(s.claims.len(), claims_tail.len() + 2);
+        assert_eq!(s.events.len(), events_tail.len() + 1);
+    }
+}
+
