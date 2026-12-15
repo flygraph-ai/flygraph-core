@@ -122,5 +122,6 @@ cargo test
 | **Lint & Complexity (`clippy`)** | Zero warnings; `.unwrap()` and `.expect()` banned in `src/`; `cognitive-complexity-threshold = 10` in `clippy.toml` |
 | **Property-Based Suite (`proptest`)** | `proptest-state-machine` passes with **≥200 cases** against `Connection::open_in_memory()` verifying Invariants #1–#9 |
 | **Schema & Re-Open Tests** | Direct SQL `UPDATE`/`DELETE`/seed-retirement/clock-rewind/lease-overlap raise SQLite `ABORT`; opening the same temp DB file twice preserves exact `events` count and `V.version` (Invariant #10) |
+| **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output. Verified 2026-12-15 on Lean 4.37.0: core Lean only (no Mathlib, no Lake project), 4 theorems (`open_idempotent`, `init_wellFormed`, `step_is_append_only`, `step_preserves_wellFormed`), no `sorry`, only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`) |
 | **LOC Budget** | Core library stays within **800–1,500 LOC** (hard ceiling: **2,500 LOC**) |
 

@@ -43,11 +43,7 @@ pub fn is_seed_kind(k: &str) -> bool {
 }
 
 pub fn max_ts(a: Timestamp, b: Timestamp) -> Timestamp {
-    if a <= b {
-        b
-    } else {
-        a
-    }
+    if a <= b { b } else { a }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,7 +267,8 @@ impl GraphState {
         let mut seen: Vec<(NodeId, Kind)> = Vec::new();
         let mut out = Vec::new();
         for r in &self.nodes {
-            if self.node_retired(&r.node_id) || seen.iter().any(|s| s.0 == r.node_id && s.1 == r.kind)
+            if self.node_retired(&r.node_id)
+                || seen.iter().any(|s| s.0 == r.node_id && s.1 == r.kind)
             {
                 continue;
             }
@@ -562,9 +559,7 @@ pub fn step(
         WriteOp::RetireClaim { claim_id: cid } => {
             let old = match s.claim_lease(&cid) {
                 None => {
-                    return Err(StoreError::NotFound(
-                        "NOT_FOUND: unknown claim_id".into(),
-                    ));
+                    return Err(StoreError::NotFound("NOT_FOUND: unknown claim_id".into()));
                 }
                 Some(old) => old.clone(),
             };
@@ -776,11 +771,7 @@ mod tests {
     fn cannot_retire_seed_kind() {
         let s = GraphState::init(T0);
         for k in SEED_KINDS {
-            match err(
-                &s,
-                T0,
-                WriteOp::RetireKind { kind: k.into() },
-            ) {
+            match err(&s, T0, WriteOp::RetireKind { kind: k.into() }) {
                 StoreError::InvariantViolation(m) => {
                     assert!(m.contains("permanently locked"), "{k}: {m}");
                 }
@@ -884,7 +875,10 @@ mod tests {
         assert_eq!(s.active_edges().len(), 1);
 
         ok(&mut s, T0, node("b", K_RETIRED, None));
-        assert!(s.active_edges().is_empty(), "endpoint retire must hide edge");
+        assert!(
+            s.active_edges().is_empty(),
+            "endpoint retire must hide edge"
+        );
         match err(&s, T0, edge("e2", "a", "b", K_LINK)) {
             StoreError::InvariantViolation(m) => {
                 assert!(m.contains("endpoint node is retired"));
@@ -1073,10 +1067,11 @@ mod tests {
         assert_eq!(s.last_recorded_at(), T0 + 50);
         assert_eq!(s.last_event_id(), 3);
         assert!(s.events.windows(2).all(|w| w[0].event_id > w[1].event_id));
-        assert!(s
-            .events
-            .windows(2)
-            .all(|w| w[0].recorded_at >= w[1].recorded_at));
+        assert!(
+            s.events
+                .windows(2)
+                .all(|w| w[0].recorded_at >= w[1].recorded_at)
+        );
     }
 
     #[test]
@@ -1125,4 +1120,3 @@ mod tests {
         assert_eq!(s.events.len(), events_tail.len() + 1);
     }
 }
-
