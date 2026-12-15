@@ -50,13 +50,16 @@ CREATE TABLE IF NOT EXISTS claims (      -- one 'lease' row, then at most one 'r
 CREATE INDEX IF NOT EXISTS nodes_by_id ON nodes (node_id, kind, event_id);
 CREATE INDEX IF NOT EXISTS edges_by_id ON edges (edge_id, event_id);
 CREATE INDEX IF NOT EXISTS claims_by_node ON claims (node_id, kind, event_id);
+CREATE INDEX IF NOT EXISTS claims_by_event ON claims (event_id);
+CREATE INDEX IF NOT EXISTS vocabulary_by_event ON vocabulary (event_id, version);
+CREATE INDEX IF NOT EXISTS vocabulary_retirements_by_event ON vocabulary_retirements (event_id, version);
 
 -- ---------------------------------------------------------------- views (newest first)
 -- Ties inside one event break on kind ASC, which is the oracle's order: the seed kinds sort
 -- lease, link, node, retired, and a transfer's new 'lease' row precedes its 'retired' tombstone.
-CREATE VIEW IF NOT EXISTS vocabulary_version AS
-SELECT MAX(version) AS version
-  FROM (SELECT version FROM vocabulary UNION ALL SELECT version FROM vocabulary_retirements);
+CREATE VIEW IF NOT EXISTS vocabulary_version AS -- versions only rise, so each table's newest change holds its highest
+SELECT MAX((SELECT version FROM vocabulary ORDER BY event_id DESC, version DESC LIMIT 1),
+           COALESCE((SELECT version FROM vocabulary_retirements ORDER BY event_id DESC, version DESC LIMIT 1), 0)) AS version;
 
 CREATE VIEW IF NOT EXISTS active_vocabulary AS
 SELECT v.kind, v.event_id, v.version FROM vocabulary v
@@ -99,6 +102,15 @@ CREATE TRIGGER IF NOT EXISTS claims_no_update BEFORE UPDATE ON claims BEGIN SELE
 CREATE TRIGGER IF NOT EXISTS claims_no_delete BEFORE DELETE ON claims BEGIN SELECT RAISE(ABORT, 'INVARIANT: claims is append-only'); END;
 
 -- ---------------------------------------------------------------- write guards
+-- One operation per event: event_payload lists what each event already carries. transfer_node is set
+-- only on a claim tombstone, the one row that may be followed (by the transfer's new lease on that node).
+CREATE VIEW IF NOT EXISTS event_payload AS
+SELECT event_id, NULL AS transfer_node FROM vocabulary
+UNION ALL SELECT event_id, NULL FROM vocabulary_retirements
+UNION ALL SELECT event_id, NULL FROM nodes
+UNION ALL SELECT event_id, NULL FROM edges
+UNION ALL SELECT event_id, CASE kind WHEN 'retired' THEN node_id END FROM claims;
+
 CREATE TRIGGER IF NOT EXISTS events_no_replace BEFORE INSERT ON events BEGIN
   SELECT RAISE(ABORT, 'INVARIANT: events is append-only') WHERE EXISTS (SELECT 1 FROM events WHERE event_id = NEW.event_id);
 END;
@@ -112,6 +124,8 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS vocabulary_guard BEFORE INSERT ON vocabulary BEGIN
   SELECT RAISE(ABORT, 'INVARIANT: write must attach to the latest event') WHERE NEW.event_id IS NOT (SELECT MAX(event_id) FROM events);
+  SELECT RAISE(ABORT, 'INVARIANT: event already carries an operation') -- the four seed kinds share Event #1
+   WHERE NOT (NEW.event_id = 1 AND NEW.kind IN ('retired', 'node', 'link', 'lease')) AND EXISTS (SELECT 1 FROM event_payload WHERE event_id = NEW.event_id);
   SELECT RAISE(ABORT, 'INVARIANT: cannot re-add retired kind') WHERE EXISTS (SELECT 1 FROM vocabulary_retirements WHERE kind = NEW.kind);
   SELECT RAISE(ABORT, 'INVARIANT: kind already exists') WHERE EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind);
   SELECT RAISE(ABORT, 'INVARIANT: vocabulary version must increment by 1') -- seed kinds are V @ v1
@@ -120,6 +134,7 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS vocabulary_retirements_guard BEFORE INSERT ON vocabulary_retirements BEGIN
   SELECT RAISE(ABORT, 'INVARIANT: write must attach to the latest event') WHERE NEW.event_id IS NOT (SELECT MAX(event_id) FROM events);
+  SELECT RAISE(ABORT, 'INVARIANT: event already carries an operation') WHERE EXISTS (SELECT 1 FROM event_payload WHERE event_id = NEW.event_id);
   SELECT RAISE(ABORT, 'INVARIANT: seed kind is permanently locked') WHERE NEW.kind IN ('retired', 'node', 'link', 'lease');
   SELECT RAISE(ABORT, 'NOT_FOUND: unknown kind') WHERE NOT EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind);
   SELECT RAISE(ABORT, 'INVARIANT: kind already retired') WHERE EXISTS (SELECT 1 FROM vocabulary_retirements WHERE kind = NEW.kind);
@@ -128,7 +143,7 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS nodes_guard BEFORE INSERT ON nodes BEGIN
   SELECT RAISE(ABORT, 'INVARIANT: write must attach to the latest event') WHERE NEW.event_id IS NOT (SELECT MAX(event_id) FROM events);
-  SELECT RAISE(ABORT, 'INVARIANT: nodes is append-only') WHERE EXISTS (SELECT 1 FROM nodes WHERE event_id = NEW.event_id);
+  SELECT RAISE(ABORT, 'INVARIANT: event already carries an operation') WHERE EXISTS (SELECT 1 FROM event_payload WHERE event_id = NEW.event_id);
   SELECT RAISE(ABORT, 'INVARIANT: kind unknown or retired') WHERE NOT EXISTS (SELECT 1 FROM active_vocabulary WHERE kind = NEW.kind);
   SELECT RAISE(ABORT, 'INVARIANT: node is permanently retired') WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'retired');
   SELECT RAISE(ABORT, 'INVARIANT: node retirement value must be None') WHERE NEW.kind = 'retired' AND NEW.value IS NOT NULL;
@@ -136,9 +151,10 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS edges_guard BEFORE INSERT ON edges BEGIN
   SELECT RAISE(ABORT, 'INVARIANT: write must attach to the latest event') WHERE NEW.event_id IS NOT (SELECT MAX(event_id) FROM events);
-  SELECT RAISE(ABORT, 'INVARIANT: edges is append-only') WHERE EXISTS (SELECT 1 FROM edges WHERE event_id = NEW.event_id);
+  SELECT RAISE(ABORT, 'INVARIANT: event already carries an operation') WHERE EXISTS (SELECT 1 FROM event_payload WHERE event_id = NEW.event_id);
   SELECT RAISE(ABORT, 'INVARIANT: kind unknown or retired') WHERE NOT EXISTS (SELECT 1 FROM active_vocabulary WHERE kind = NEW.kind);
-  SELECT RAISE(ABORT, 'INVARIANT: edge is permanently retired') WHERE EXISTS (SELECT 1 FROM edges WHERE edge_id = NEW.edge_id AND kind = 'retired');
+  SELECT RAISE(ABORT, 'INVARIANT: edge is permanently retired') -- nothing follows a tombstone, so only the newest row can be one
+   WHERE 'retired' = (SELECT kind FROM edges WHERE edge_id = NEW.edge_id ORDER BY event_id DESC LIMIT 1);
   SELECT RAISE(ABORT, 'NOT_FOUND: edge endpoint node does not exist')
    WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.src_node_id) OR NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.dst_node_id);
   SELECT RAISE(ABORT, 'INVARIANT: edge endpoint node is retired')
@@ -150,22 +166,41 @@ CREATE TRIGGER IF NOT EXISTS edges_guard BEFORE INSERT ON edges BEGIN
          <> (SELECT src_node_id, dst_node_id FROM edges WHERE edge_id = NEW.edge_id ORDER BY event_id DESC LIMIT 1);
 END;
 
+-- The two guards below are gated on kind, so any other kind must be stopped here, not only by the CHECK.
+CREATE TRIGGER IF NOT EXISTS claims_kind_guard BEFORE INSERT ON claims WHEN NEW.kind NOT IN ('lease', 'retired') BEGIN
+  SELECT RAISE(ABORT, 'INVARIANT: claim kind must be lease or retired');
+END;
+
 -- A lease inserted on an event that already tombstones a claim on its node is the second half of a transfer.
+-- RAISE takes only a literal message, so each transfer-worded check sits just ahead of its acquire twin.
 CREATE TRIGGER IF NOT EXISTS claims_lease_guard BEFORE INSERT ON claims WHEN NEW.kind = 'lease' BEGIN
   SELECT RAISE(ABORT, 'INVARIANT: write must attach to the latest event') WHERE NEW.event_id IS NOT (SELECT MAX(event_id) FROM events);
+  SELECT RAISE(ABORT, 'INVARIANT: event already carries an operation')
+   WHERE EXISTS (SELECT 1 FROM event_payload WHERE event_id = NEW.event_id AND transfer_node IS NOT NEW.node_id);
   SELECT RAISE(ABORT, 'NOT_FOUND: claim target node does not exist') WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id);
+  SELECT RAISE(ABORT, 'INVARIANT: target node is retired')
+   WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'retired') AND EXISTS (SELECT 1 FROM claims WHERE node_id = NEW.node_id AND kind = 'retired' AND event_id = NEW.event_id);
   SELECT RAISE(ABORT, 'INVARIANT: cannot claim retired node') WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'retired');
   SELECT RAISE(ABORT, 'CONFLICT: old claim expired at recorded_at')
    WHERE EXISTS (SELECT 1 FROM claims WHERE node_id = NEW.node_id AND kind = 'retired' AND event_id = NEW.event_id
                     AND expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id));
+  SELECT RAISE(ABORT, 'INVARIANT: new_claim_id must be fresh')
+   WHERE EXISTS (SELECT 1 FROM claims WHERE claim_id = NEW.claim_id) AND EXISTS (SELECT 1 FROM claims WHERE node_id = NEW.node_id AND kind = 'retired' AND event_id = NEW.event_id);
   SELECT RAISE(ABORT, 'INVARIANT: claim_id must be fresh') WHERE EXISTS (SELECT 1 FROM claims WHERE claim_id = NEW.claim_id);
+  SELECT RAISE(ABORT, 'INVARIANT: new_expires_at must be > recorded_at')
+   WHERE NEW.expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id) AND EXISTS (SELECT 1 FROM claims WHERE node_id = NEW.node_id AND kind = 'retired' AND event_id = NEW.event_id);
   SELECT RAISE(ABORT, 'INVARIANT: expires_at must be > recorded_at')
    WHERE NEW.expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);
-  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease') WHERE EXISTS (SELECT 1 FROM active_claims WHERE node_id = NEW.node_id);
+  -- Only the node's newest lease can be active: each lease was admitted here with every earlier one retired
+  -- or expired, and the clock never moves back. Checking that one row keeps renewal cost flat.
+  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')
+   WHERE EXISTS (SELECT 1 FROM active_claims WHERE node_id = NEW.node_id
+                    AND event_id = (SELECT MAX(event_id) FROM claims WHERE node_id = NEW.node_id AND kind = 'lease'));
 END;
 
 CREATE TRIGGER IF NOT EXISTS claims_retire_guard BEFORE INSERT ON claims WHEN NEW.kind = 'retired' BEGIN
   SELECT RAISE(ABORT, 'INVARIANT: write must attach to the latest event') WHERE NEW.event_id IS NOT (SELECT MAX(event_id) FROM events);
+  SELECT RAISE(ABORT, 'INVARIANT: event already carries an operation') WHERE EXISTS (SELECT 1 FROM event_payload WHERE event_id = NEW.event_id);
   SELECT RAISE(ABORT, 'NOT_FOUND: unknown claim_id') WHERE NOT EXISTS (SELECT 1 FROM claims WHERE claim_id = NEW.claim_id AND kind = 'lease');
   SELECT RAISE(ABORT, 'INVARIANT: claim already retired') WHERE EXISTS (SELECT 1 FROM claims WHERE claim_id = NEW.claim_id AND kind = 'retired');
   SELECT RAISE(ABORT, 'INVARIANT: claim tombstone must echo its lease')
