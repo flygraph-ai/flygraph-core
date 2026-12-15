@@ -1,4 +1,4 @@
--- flygraph-core storage schema: append-only, event-sourced graph (SQLite 3.38+).
+-- flygraph-core storage schema: append-only, event-sourced graph (SQLite >= 3.45.1).
 -- Source of truth for meaning: tests/flygraph-core.lean, mirrored by `step` in tests/oracle.rs.
 -- Guard triggers raise the oracle's messages where it has one; the prefix (INVARIANT: / CONFLICT: /
 -- NOT_FOUND:) names the StoreError variant. Guards run in the oracle's check order. Idempotent: safe to re-run.
@@ -175,7 +175,7 @@ CREATE TRIGGER IF NOT EXISTS claims_kind_guard BEFORE INSERT ON claims WHEN NEW.
 END;
 
 -- A lease inserted on an event that already tombstones a claim on its node is the second half of a transfer.
--- On the 3.38 floor RAISE takes only a literal message, so each transfer-worded check sits just ahead of its acquire twin.
+-- On the 3.45.1 floor RAISE takes only a literal message, so each transfer-worded check sits just ahead of its acquire twin.
 CREATE TRIGGER IF NOT EXISTS claims_lease_guard BEFORE INSERT ON claims WHEN NEW.kind = 'lease' BEGIN
   SELECT RAISE(ABORT, 'INVARIANT: write must attach to the latest event') WHERE NEW.event_id IS NOT (SELECT MAX(event_id) FROM events);
   SELECT RAISE(ABORT, 'INVARIANT: event already carries an operation')

@@ -1,7 +1,7 @@
 # AGENTS.md — Storage-First Event-Sourced Graph (Rust Library Crate)
 
 ## 1. Mission & Core Philosophy
-This repository is a reusable **Rust library crate (Edition 2024)** implementing a minimal, append-only, event-sourced graph over **SQLite 3.38+**.
+This repository is a reusable **Rust library crate (Edition 2024)** implementing a minimal, append-only, event-sourced graph over **SQLite ≥ 3.45.1**.
 **Storage is the source of truth.** Never design public structs, traits, or wrappers ahead of `src/schema.sql`.
 
 Target core library size: **800–1,500 LOC** (hard ceiling: **2,500 LOC**).
@@ -145,7 +145,7 @@ cargo test
 | **Lint & Complexity (`clippy`)** | Zero warnings; `.unwrap()` and `.expect()` banned in `src/`; `cognitive-complexity-threshold = 10` in `clippy.toml` |
 | **Property-Based Suite (`proptest`)** | `proptest-state-machine` passes with **≥200 cases** against `Connection::open_in_memory()` verifying Invariants #1–#9 |
 | **Schema & Re-Open Tests** | Direct SQL `UPDATE`/`DELETE`/seed-retirement/clock-rewind/lease-overlap raise SQLite `ABORT`; opening the same temp DB file twice preserves exact `events` count and `V.version` (Invariant #10) |
-| **SQLite Versions** | `src/schema.sql` as locked (227 lines, `user_version = 1`) verified 2026-12-15 on SQLite 3.45.1 (init, re-open, guards) and on 3.55.0, which `rusqlite` 0.44 bundles (differential against `tests/oracle.rs`). The 3.38.0 floor was last verified on the 210-line predecessor and has not been re-run since |
+| **SQLite Versions** | `src/schema.sql` as locked (227 lines, `user_version = 1`) verified 2026-12-15 on SQLite 3.45.1 (init, re-open, guards) and on 3.55.0, which `rusqlite` 0.44 bundles (differential against `tests/oracle.rs`). 3.45.1 is the minimum supported version; nothing older is tested |
 | **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output. Verified 2026-12-15 on Lean 4.37.0: core Lean only (no Mathlib, no Lake project), 4 theorems (`open_idempotent`, `init_wellFormed`, `step_is_append_only`, `step_preserves_wellFormed`), no `sorry`, only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`) |
 | **LOC Budget** | Core library stays within **800–1,500 LOC** (hard ceiling: **2,500 LOC**) |
 
