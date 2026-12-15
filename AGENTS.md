@@ -34,7 +34,7 @@ Keep the layout flat (max 2 directory levels; **no** `utils.rs`, `helpers.rs`, o
 
 | Step | Path | LOC Budget | Responsibility |
 |---|---|---|---|
-| **1** | `src/schema.sql` | ~150 LOC | Idempotent append-only tables (`IF NOT EXISTS`), `STRICT` mode, triggers, foreign keys, `active_*` views, `INSERT OR IGNORE` Event `#1` seed |
+| **1** | `src/schema.sql` | ~150 LOC | Idempotent append-only tables (`IF NOT EXISTS`), `STRICT` mode, triggers, foreign keys, `active_*` and `event_clock` views, `INSERT OR IGNORE` Event `#1` seed, closing `application_id` / `user_version` format stamp |
 | **2** | `src/store.rs` & `src/lib.rs` | 300–550 LOC | Single `GraphStore` struct (`open`, `open_in_memory`) embedding `include_str!("schema.sql")`; thin `src/lib.rs` re-exporting the public API |
 | **3** | `tests/` | 300–600 LOC | `proptest-state-machine`, schema enforcement, and on-disk idempotent re-open tests |
 | **4** | *(Optional)* Separate crate / Cargo feature | Out of core | Any HTTP API or CLI must live in a separate binary crate or behind a non-default Cargo feature so library consumers pull zero extra deps |
@@ -53,8 +53,10 @@ Keep the layout flat (max 2 directory levels; **no** `utils.rs`, `helpers.rs`, o
 - `GraphStore::open(path: impl AsRef<Path>) -> Result<Self, StoreError>`
 - `GraphStore::open_in_memory() -> Result<Self, StoreError>`
 
+**Format stamp.** `schema.sql` ends by setting `PRAGMA application_id = 0x464C5947` (`'FLYG'`) and `PRAGMA user_version = 1`; raise `user_version` whenever any schema object changes. `open` reads both before anything else: on an empty, unstamped file it runs the script inside one `BEGIN IMMEDIATE`; on a file stamped with the current version it skips the script; anything else is `StoreError::Storage`.
+
 ### The 7 Allowed Core Write Operations (`src/store.rs`)
-All mutations run inside `TransactionBehavior::Immediate` (`BEGIN IMMEDIATE`), record an authoritative `Event` timestamp, and append to `events`:
+All mutations run inside `TransactionBehavior::Immediate` (`BEGIN IMMEDIATE`), record an authoritative `Event` timestamp, and append to `events` with an explicit `event_id = last + 1` (the `BEFORE INSERT` guard rejects an auto-assigned id):
 
 1. `add_kind(&mut self, kind: &str)` *(increments `V` version by +1)*
 2. `retire_kind(&mut self, kind: &str)` *(increments `V` version by +1)*
@@ -73,7 +75,7 @@ Each reads one view and returns rows newest first (`event_id DESC`), with its ow
 2. `active_nodes(&self) -> Result<Vec<NodeRow>, StoreError>`
 3. `active_edges(&self) -> Result<Vec<EdgeRow>, StoreError>`
 4. `active_claims(&self) -> Result<Vec<ClaimRow>, StoreError>` *(no `as_of` argument: evaluated at the latest `recorded_at`)*
-5. `last_recorded_at(&self) -> Result<i64, StoreError>` *(the event clock that claim expiry is checked against)*
+5. `last_recorded_at(&self) -> Result<i64, StoreError>` *(view `event_clock`: the event clock that claim expiry is checked against)*
 
 ### Read Row Types
 Row structs mirror their view's columns, all fields `pub`:
@@ -92,7 +94,7 @@ A `claim_id` is stored as lowercase hyphenated text (`Uuid`'s default `Display` 
   - `StoreError::ClaimConflict(String)`
   - `StoreError::NotFound(String)`
   - `StoreError::Storage(String)` *(only for I/O or database open failures)*
-- **Product Types for Reads:** All read methods query SQLite `VIEW`s (`active_vocabulary`, `vocabulary_version`, `active_nodes`, `active_edges`, `active_claims`) or `WITH RECURSIVE` CTEs and return typed structs (`Vec<NodeRow>`, `Vec<EdgeRow>`, `Vec<ClaimRow>`, `VocabState`).
+- **Product Types for Reads:** All read methods query SQLite `VIEW`s (`active_vocabulary`, `vocabulary_version`, `active_nodes`, `active_edges`, `active_claims`, `event_clock`) or `WITH RECURSIVE` CTEs and return typed structs (`Vec<NodeRow>`, `Vec<EdgeRow>`, `Vec<ClaimRow>`, `VocabState`).
 - **Strict Boundary:** `serde_json::Value` and `HashMap<String, ...>` are **banned** from `src/`.
 
 ---
@@ -143,6 +145,7 @@ cargo test
 | **Lint & Complexity (`clippy`)** | Zero warnings; `.unwrap()` and `.expect()` banned in `src/`; `cognitive-complexity-threshold = 10` in `clippy.toml` |
 | **Property-Based Suite (`proptest`)** | `proptest-state-machine` passes with **≥200 cases** against `Connection::open_in_memory()` verifying Invariants #1–#9 |
 | **Schema & Re-Open Tests** | Direct SQL `UPDATE`/`DELETE`/seed-retirement/clock-rewind/lease-overlap raise SQLite `ABORT`; opening the same temp DB file twice preserves exact `events` count and `V.version` (Invariant #10) |
+| **SQLite Versions** | `src/schema.sql` as locked (227 lines, `user_version = 1`) verified 2026-12-15 on SQLite 3.45.1 (init, re-open, guards) and on 3.55.0, which `rusqlite` 0.44 bundles (differential against `tests/oracle.rs`). The 3.38.0 floor was last verified on the 210-line predecessor and has not been re-run since |
 | **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output. Verified 2026-12-15 on Lean 4.37.0: core Lean only (no Mathlib, no Lake project), 4 theorems (`open_idempotent`, `init_wellFormed`, `step_is_append_only`, `step_preserves_wellFormed`), no `sorry`, only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`) |
 | **LOC Budget** | Core library stays within **800–1,500 LOC** (hard ceiling: **2,500 LOC**) |
 

@@ -294,3 +294,53 @@ own right and could be closed with a `COALESCE`.
 
 Not covered: power loss mid-statement, file-backed timings (all timings are in memory),
 `ANALYZE`-influenced plans.
+
+## Lock-in pass
+
+Run 2026-12-15 against the 217-line schema; changes below produced the 227-line file. Five
+reviews: oracle differential, raw-SQL attack, re-open/compatibility, plans and cost, Lean/spec
+conformance. The differential found no divergence (5.5M steps), and the changed file was re-run
+through the same harness (hand cases, i64 extremes, 721k random steps, schema re-run
+mid-history): 0 mismatches.
+
+### Changed in the schema
+
+- **`events_guard` is now `BEFORE INSERT`** and replaces `events_no_replace`. As an `AFTER`
+  trigger it relied on the journal to undo a rejected row; with `PRAGMA journal_mode = OFF` the
+  row stayed, so the clock could be rewound and two leases made active on one node.
+- **`active_edges` asks `nodes` directly** whether an endpoint is retired. Probing `active_nodes`
+  walked an endpoint's whole history per edge: 300 edges on a node rewritten 20k times read in
+  1.8 s before and 0.7 ms after.
+- **Vocabulary version check uses `IS NOT`**, so it no longer passes on an empty vocabulary, and
+  **the seed completes a partial seed** (`kind NOT IN`) instead of skipping when any kind exists.
+- **`event_clock` view** gives `last_recorded_at` a view to read, as the spec requires of reads.
+- **Format stamp:** the script ends with `PRAGMA application_id = 0x464C5947` ('FLYG') and
+  `PRAGMA user_version = 1`.
+- Comments corrected; dead `c.kind ASC` tie-break dropped from `active_claims`.
+
+### Notes for `store.rs` from this pass
+
+- **Pass `event_id` explicitly** (`last + 1`). An auto-assigned id is not visible to a `BEFORE`
+  trigger, so `INSERT INTO events (recorded_at) ...` is rejected.
+- **Gate `open` on the stamp.** Both pragmas are transactional, and setting one takes the write
+  lock even when the value is unchanged; reading does not. Read them first: on an empty unstamped
+  file run the script inside one `BEGIN IMMEDIATE`; on a file stamped with this version skip the
+  script; anything else is `StoreError::Storage`. Re-running the script unconditionally would
+  relabel an older file without changing its trigger or view bodies.
+- **Skipping the script also matters for read-only opens:** on the bundled 3.55.0 the DDL fails
+  on a read-only connection even with `IF NOT EXISTS`.
+- **Transfer:** tombstone first, then lease, and roll back the whole transaction if the lease
+  half fails, or a failed transfer becomes a retire.
+- **Event #1 is stamped with `unixepoch()`**, before `set_now` can apply. Tests must seed the
+  oracle from `last_recorded_at()` and pin times at or above it.
+- **Row mapping needs an error path** for a `claim_id` that is not a lowercase UUID and for TEXT
+  that is not valid UTF-8; raw SQL can store both.
+
+### Left as is
+
+- `active_claims` is linear in claim history (one lease renewed 1M times: 1.4 s for one row). A
+  loose scan per node is far faster for renewal-heavy stores but slower for many claimed nodes.
+- `claim_id` shape is not enforced in the schema (a GLOB trigger would do it).
+- `nodes_by_id` and `edges_by_id` name `event_id`, which the rowid already supplies; dropping it
+  saves 16-21% of index size, no time. Checked on 3.45.1 only.
+- Not re-verified on SQLite 3.38.0 in this pass.
