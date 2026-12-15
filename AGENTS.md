@@ -14,7 +14,7 @@ Every feature must map cleanly to these six elements—do not invent additional 
 | Symbol | Name | Definition |
 |---|---|---|
 | `x` | `Event` | Any append-only entry or modification to `n, e, k, c, V` with a timestamp |
-| `n` | `Node` | An entity entry carrying defined `Kind`s |
+| `n` | `Node` | An entity entry carrying defined `Kind`s, each with an optional text value |
 | `e` | `Edge` | A directed connection (`src -> dst`) between two nodes with a `Kind` |
 | `k` | `Kind` | An atomic semantic label belonging to `V` |
 | `c` | `Claim` | A time-limited lease (work token) indicating active work on a `Node` |
@@ -58,11 +58,32 @@ All mutations run inside `TransactionBehavior::Immediate` (`BEGIN IMMEDIATE`), r
 
 1. `add_kind(&mut self, kind: &str)` *(increments `V` version by +1)*
 2. `retire_kind(&mut self, kind: &str)` *(increments `V` version by +1)*
-3. `record_node(&mut self, node_id: &str, kind: &str)`
+3. `record_node(&mut self, node_id: &str, kind: &str, value: Option<&str>)` *(`value` must be `None` when `kind` is `"retired"`)*
 4. `record_edge(&mut self, edge_id: &str, src_node_id: &str, dst_node_id: &str, kind: &str)`
 5. `acquire_claim(&mut self, node_id: &str, holder: &str, expires_at: i64, claim_id: Option<Uuid>)`
 6. `retire_claim(&mut self, claim_id: Uuid)`
 7. `transfer_claim(&mut self, old_claim_id: Uuid, new_holder: &str, new_expires_at: i64, new_claim_id: Option<Uuid>)` *(atomic retire + acquire for both renewal and handover)*
+
+**Event clock.** No write takes a time argument. Each write reads the wall clock (UTC epoch seconds) and records `max(latest recorded_at, now)`, so the clock is clamped rather than rejected. For tests only, `#[doc(hidden)] pub fn set_now(&mut self, now: Option<i64>)` pins the time source to a fixed value (`None` returns to the wall clock); the clamp still applies.
+
+### The 5 Read Operations (`src/store.rs`)
+Each reads one view and returns rows newest first (`event_id DESC`), with its own `ORDER BY`:
+
+1. `vocabulary(&self) -> Result<VocabState, StoreError>` *(views `vocabulary_version` and `active_vocabulary`)*
+2. `active_nodes(&self) -> Result<Vec<NodeRow>, StoreError>`
+3. `active_edges(&self) -> Result<Vec<EdgeRow>, StoreError>`
+4. `active_claims(&self) -> Result<Vec<ClaimRow>, StoreError>` *(no `as_of` argument: evaluated at the latest `recorded_at`)*
+5. `last_recorded_at(&self) -> Result<i64, StoreError>` *(the event clock that claim expiry is checked against)*
+
+### Read Row Types
+Row structs mirror their view's columns, all fields `pub`:
+
+- `VocabState { version: i64, kinds: Vec<String> }` *(`kinds` newest first, ties by `kind` ascending)*
+- `NodeRow { event_id: EventId, node_id: String, kind: String, value: Option<String> }` *(one row per `(node_id, kind)`, holding its latest value)*
+- `EdgeRow { event_id: EventId, edge_id: String, src_node_id: String, dst_node_id: String, kind: String }`
+- `ClaimRow { event_id: EventId, claim_id: Uuid, node_id: String, holder: String, kind: String, expires_at: i64 }`
+
+A `claim_id` is stored as lowercase hyphenated text (`Uuid`'s default `Display` form).
 
 ### Native Algebraic Data Types (ADTs) — Zero Untyped Maps or JSON
 - **Sum Type for Writes:** Every write method returns `Result<EventId, StoreError>`, where `EventId(pub i64)` wraps the appended `event_id`. Never leak raw `rusqlite::Error`, `anyhow::Error`, or `Box<dyn Error>`.
@@ -83,7 +104,7 @@ These invariants are formally verified (Lean 4) and must be enforced by SQLite c
 2. **Monotonic Event Clock:** Every `Event` carries an authoritative UTC epoch timestamp (`recorded_at`) that never moves backward (`prev.recorded_at <= next.recorded_at`). All `Claim` expiry checks evaluate against this clock.
 3. **Seed Lock & Monotonic Vocabulary Version:** `V` starts at `version = 1` containing `"retired"`, `"node"`, `"link"`, and `"lease"`. Those 4 seed kinds can never be retired, and every `add_kind` or `retire_kind` strictly increments `V.version` by `+1`.
 4. **Vocabulary Integrity:** Every `kind` on `n`, `e`, and `c` must exist in `vocabulary` (enforced via FK).
-5. **Claim Mutual Exclusion:** At any timestamp `t`, each `node_id` has **at most one** active `"lease"` claim (`kind = 'lease'`, not retired, `t < expires_at`).
+5. **Claim Mutual Exclusion:** At the current event clock and any later timestamp (`t >= ` the latest `recorded_at`), each `node_id` has **at most one** active `"lease"` claim (`kind = 'lease'`, not retired, `t < expires_at`). Nothing is claimed for timestamps before the latest event.
 6. **Fresh Claim IDs:** Every new lease must use a unique `claim_id` (UUID v4) so it never collides with a historical `"retired"` tombstone.
 7. **Zero-Gap Transfers:** Renewal and handover execute `retire_claim` + `acquire_claim` inside a single `BEGIN IMMEDIATE` transaction.
 8. **No Dangling Edges:** `active_edges` must only return edges whose `src_node_id` and `dst_node_id` are both in `active_nodes`.
