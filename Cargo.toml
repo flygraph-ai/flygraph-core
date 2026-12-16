@@ -2,6 +2,13 @@
 name = "flygraph-core"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
+description = "A minimal, append-only, event-sourced graph over SQLite"
+license = "MIT"
+homepage = "https://flygraph.ai"
+keywords = ["graph", "sqlite", "event-sourcing", "append-only"]
+categories = ["database"]
+exclude = ["/AGENTS.md", "/CLAUDE.md", "/clippy.toml", "/.gitignore"]
 autotests = false
 autobenches = false
 
