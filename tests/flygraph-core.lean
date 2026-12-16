@@ -319,10 +319,10 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
   | .transferClaim oldCid newHolder newExp newCid =>
     match s.claimLease oldCid with
     | none =>
-      .error (.notFound "NOT_FOUND: unknown old_claim_id")
+      .error (.notFound "NOT_FOUND: unknown claim_id")
     | some old =>
       if s.claimRetired oldCid then
-        .error (.invariantViolation "INVARIANT: old claim already retired")
+        .error (.invariantViolation "INVARIANT: claim already retired")
       else if s.nodeRetired old.nodeId then
         .error (.invariantViolation "INVARIANT: target node is retired")
       else if ev.recordedAt ≥ old.expiresAt then

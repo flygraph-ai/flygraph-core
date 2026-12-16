@@ -589,15 +589,13 @@ pub fn step(
         } => {
             let old = match s.claim_lease(&old_cid) {
                 None => {
-                    return Err(StoreError::NotFound(
-                        "NOT_FOUND: unknown old_claim_id".into(),
-                    ));
+                    return Err(StoreError::NotFound("NOT_FOUND: unknown claim_id".into()));
                 }
                 Some(old) => old.clone(),
             };
             if s.claim_retired(&old_cid) {
                 return Err(StoreError::InvariantViolation(
-                    "INVARIANT: old claim already retired".into(),
+                    "INVARIANT: claim already retired".into(),
                 ));
             }
             if s.node_retired(&old.node_id) {

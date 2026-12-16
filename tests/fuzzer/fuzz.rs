@@ -379,27 +379,12 @@ fn map_err(raw: &str) -> Option<StoreError> {
     }
 }
 
-/// Known wording exceptions: tombstone half of a transfer.
-fn known_wording(op: &WriteOp, sql: &StoreError, ora: &StoreError) -> bool {
-    if !matches!(op, WriteOp::TransferClaim { .. }) {
-        return false;
-    }
-    matches!(
-        (sql, ora),
-        (StoreError::NotFound(a), StoreError::NotFound(b)) if a == "NOT_FOUND: unknown claim_id" && b == "NOT_FOUND: unknown old_claim_id"
-    ) || matches!(
-        (sql, ora),
-        (StoreError::InvariantViolation(a), StoreError::InvariantViolation(b)) if a == "INVARIANT: claim already retired" && b == "INVARIANT: old claim already retired"
-    )
-}
-
 // ---------------------------------------------------------------- harness core
 #[derive(Default)]
 struct Stats {
     steps: u64,
     ok: u64,
     err: u64,
-    known_wording: u64,
     msgs: BTreeMap<String, u64>,
     ok_by_op: BTreeMap<&'static str, u64>,
     mismatches: Vec<String>,
@@ -410,7 +395,6 @@ impl Stats {
         self.steps += o.steps;
         self.ok += o.ok;
         self.err += o.err;
-        self.known_wording += o.known_wording;
         for (k, v) in o.msgs {
             *self.msgs.entry(k).or_default() += v;
         }
@@ -498,13 +482,8 @@ fn step_both(
                         problem.push_str(&format!("  unexpected extended code: {raw}\n"));
                     }
                     if se != oe {
-                        if known_wording(op, &se, &oe) {
-                            st.known_wording += 1;
-                        } else {
-                            problem.push_str(&format!(
-                                "  error differs: sqlite {se:?} oracle {oe:?}\n"
-                            ));
-                        }
+                        problem
+                            .push_str(&format!("  error differs: sqlite {se:?} oracle {oe:?}\n"));
                     }
                 }
             }
@@ -886,8 +865,8 @@ fn run_parallel(
 
 fn report(label: &str, st: &Stats, verbose: bool) {
     println!(
-        "== {label}: steps={} ok={} err={} known_wording={} MISMATCHES={}",
-        st.steps, st.ok, st.err, st.known_wording, st.mismatch_count
+        "== {label}: steps={} ok={} err={} MISMATCHES={}",
+        st.steps, st.ok, st.err, st.mismatch_count
     );
     if verbose {
         println!("  ok by op: {:?}", st.ok_by_op);
