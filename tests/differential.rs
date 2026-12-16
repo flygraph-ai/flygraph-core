@@ -4,6 +4,11 @@
 //! must be equal, and after every step all five reads must equal the oracle's views, row for row
 //! and in order. On top of the oracle comparison the invariants that can be seen through the public
 //! API are asserted directly, so they do not rest on the oracle alone.
+//!
+//! The oracle takes every claim id as an input, while the store generates one when the caller
+//! passes `None`. A step that omits the id gives the oracle a stand-in and gives the store `None`;
+//! the id the store generated is then read back and paired with the stand-in, and the pairing
+//! translates ids in both directions for the rest of the case.
 
 // tests/oracle.rs is read-only and three of its own tests exceed the cognitive-complexity threshold,
 // so it is compiled here as a module (Cargo.toml sets `autotests = false`) and the lint is allowed
@@ -30,10 +35,12 @@ const ROW_KINDS: [&str; 10] = [
 
 /// One generated write. `dt` is added to the model's latest `recorded_at` to get `now`, so it also
 /// covers a wall clock that runs backward. Inside `op`, the two expiry fields are offsets from `now`.
+/// `omit` leaves the new claim id of an acquire or a transfer to the store; other writes ignore it.
 #[derive(Clone, Debug)]
 struct Step {
     dt: i64,
     op: WriteOp,
+    omit: bool,
 }
 
 /// What the oracle did with the latest step: the resolved inputs and the expected result.
@@ -41,6 +48,7 @@ struct Step {
 struct Applied {
     now: i64,
     op: WriteOp,
+    omit: bool,
     expected: Result<i64, oracle::StoreError>,
 }
 
@@ -50,14 +58,29 @@ struct Model {
     last: Option<Applied>,
 }
 
-fn resolve(op: &WriteOp, now: i64) -> WriteOp {
-    let mut op = op.clone();
-    if let WriteOp::AcquireClaim { expires_at: t, .. }
+/// The id the oracle uses where the store generates one. It is keyed by the event count, so it is
+/// fresh in the oracle, and it lies outside the range `claim_id` draws from.
+fn stand_in(graph: &GraphState) -> String {
+    Uuid::from_u128(1 << 64 | graph.events.len() as u128).to_string()
+}
+
+fn resolve(step: &Step, graph: &GraphState, now: i64) -> WriteOp {
+    let mut op = step.op.clone();
+    if let WriteOp::AcquireClaim {
+        expires_at: t,
+        claim_id: id,
+        ..
+    }
     | WriteOp::TransferClaim {
-        new_expires_at: t, ..
+        new_expires_at: t,
+        new_claim_id: id,
+        ..
     } = &mut op
     {
         *t += now;
+        if step.omit {
+            *id = stand_in(graph);
+        }
     }
     op
 }
@@ -163,24 +186,75 @@ impl ReferenceStateMachine for Model {
     fn transitions(model: &Model) -> BoxedStrategy<Step> {
         let graph = &model.graph;
         let op = prop_oneof![3 => vocabulary_ops(), 9 => graph_ops(graph), 7 => claim_ops(graph)];
-        (-3i64..=5, op).prop_map(|(dt, op)| Step { dt, op }).boxed()
+        (-3i64..=5, op, proptest::bool::weighted(0.4))
+            .prop_map(|(dt, op, omit)| Step { dt, op, omit })
+            .boxed()
     }
 
     fn apply(mut model: Model, step: &Step) -> Model {
         let now = model.graph.last_recorded_at() + step.dt;
-        let op = resolve(&step.op, now);
+        let op = resolve(step, &model.graph, now);
         let expected = model.graph.apply(now, op.clone());
-        model.last = Some(Applied { now, op, expected });
+        model.last = Some(Applied {
+            now,
+            op,
+            omit: step.omit,
+            expected,
+        });
         model
     }
 }
 
-fn uuid(claim_id: &str) -> Uuid {
-    Uuid::parse_str(claim_id).expect("generated claim ids are UUIDs")
+/// The store and, for every id it generated, the oracle's stand-in paired with the real id.
+struct Sut {
+    store: GraphStore,
+    generated: Vec<(String, Uuid)>,
 }
 
-fn run(store: &mut GraphStore, op: &WriteOp) -> Result<EventId, StoreError> {
-    match op {
+/// The store's id for an oracle id.
+fn uuid(generated: &[(String, Uuid)], claim_id: &str) -> Uuid {
+    match generated.iter().find(|(stand_in, _)| stand_in == claim_id) {
+        Some((_, real)) => *real,
+        None => Uuid::parse_str(claim_id).expect("generated claim ids are UUIDs"),
+    }
+}
+
+/// The oracle's id for a store id.
+fn oracle_id(generated: &[(String, Uuid)], claim_id: Uuid) -> String {
+    match generated.iter().find(|(_, real)| *real == claim_id) {
+        Some((stand_in, _)) => stand_in.clone(),
+        None => claim_id.to_string(),
+    }
+}
+
+/// The stand-in the oracle used, if this step left its new claim id to the store.
+fn omitted_id(applied: &Applied) -> Option<&str> {
+    match &applied.op {
+        WriteOp::AcquireClaim { claim_id, .. }
+        | WriteOp::TransferClaim {
+            new_claim_id: claim_id,
+            ..
+        } if applied.omit => Some(claim_id),
+        _ => None,
+    }
+}
+
+/// Pairs the id the store generated at `event_id` with the oracle's stand-in. A lease is active
+/// straight after it is written, so the read finds it.
+fn learn(sut: &mut Sut, event_id: i64, stand_in: &str) {
+    let claims = sut.store.active_claims().expect("active_claims");
+    let lease = claims
+        .iter()
+        .find(|c| c.event_id.0 == event_id)
+        .expect("the new lease is active");
+    assert_eq!(lease.claim_id.get_version_num(), 4, "generated id is v4");
+    sut.generated.push((stand_in.to_string(), lease.claim_id));
+}
+
+fn run(sut: &mut Sut, applied: &Applied) -> Result<EventId, StoreError> {
+    let Sut { store, generated } = sut;
+    let supplied = |claim_id: &str| (!applied.omit).then(|| uuid(generated, claim_id));
+    match &applied.op {
         WriteOp::AddKind { kind } => store.add_kind(kind),
         WriteOp::RetireKind { kind } => store.retire_kind(kind),
         WriteOp::RecordNode {
@@ -199,18 +273,18 @@ fn run(store: &mut GraphStore, op: &WriteOp) -> Result<EventId, StoreError> {
             holder,
             expires_at,
             claim_id,
-        } => store.acquire_claim(node_id, holder, *expires_at, Some(uuid(claim_id))),
-        WriteOp::RetireClaim { claim_id } => store.retire_claim(uuid(claim_id)),
+        } => store.acquire_claim(node_id, holder, *expires_at, supplied(claim_id)),
+        WriteOp::RetireClaim { claim_id } => store.retire_claim(uuid(generated, claim_id)),
         WriteOp::TransferClaim {
             old_claim_id,
             new_holder,
             new_expires_at,
             new_claim_id,
         } => store.transfer_claim(
-            uuid(old_claim_id),
+            uuid(generated, old_claim_id),
             new_holder,
             *new_expires_at,
-            Some(uuid(new_claim_id)),
+            supplied(new_claim_id),
         ),
     }
 }
@@ -243,10 +317,10 @@ fn as_oracle_edge(row: &EdgeRow) -> oracle::EdgeRow {
     }
 }
 
-fn as_oracle_claim(row: &ClaimRow) -> oracle::ClaimRow {
+fn as_oracle_claim(generated: &[(String, Uuid)], row: &ClaimRow) -> oracle::ClaimRow {
     oracle::ClaimRow {
         event_id: row.event_id.0,
-        claim_id: row.claim_id.to_string(),
+        claim_id: oracle_id(generated, row.claim_id),
         node_id: row.node_id.clone(),
         holder: row.holder.clone(),
         kind: row.kind.clone(),
@@ -283,10 +357,8 @@ fn check_step(before: (i64, i64), after: (i64, i64), applied: &Applied) {
 }
 
 /// The store's reads equal the oracle's views: same rows, same order.
-fn check_reads(
-    store: &GraphStore,
-    graph: &GraphState,
-) -> (Vec<NodeRow>, Vec<EdgeRow>, Vec<ClaimRow>) {
+fn check_reads(sut: &Sut, graph: &GraphState) -> (Vec<NodeRow>, Vec<EdgeRow>, Vec<ClaimRow>) {
+    let store = &sut.store;
     let clock = store.last_recorded_at().expect("event_clock");
     assert_eq!(clock, graph.last_recorded_at());
     let vocabulary = store.vocabulary().expect("vocabulary");
@@ -297,7 +369,10 @@ fn check_reads(
     let claims = store.active_claims().expect("active_claims");
     let node_rows: Vec<_> = nodes.iter().map(as_oracle_node).collect();
     let edge_rows: Vec<_> = edges.iter().map(as_oracle_edge).collect();
-    let claim_rows: Vec<_> = claims.iter().map(as_oracle_claim).collect();
+    let claim_rows: Vec<_> = claims
+        .iter()
+        .map(|row| as_oracle_claim(&sut.generated, row))
+        .collect();
     assert_eq!(node_rows, graph.active_nodes());
     assert_eq!(edge_rows, graph.active_edges());
     assert_eq!(claim_rows, graph.active_claims(clock));
@@ -339,27 +414,33 @@ fn check_claims(claims: &[ClaimRow], clock: i64) {
 struct StoreUnderTest;
 
 impl StateMachineTest for StoreUnderTest {
-    type SystemUnderTest = GraphStore;
+    type SystemUnderTest = Sut;
     type Reference = Model;
 
-    fn init_test(_: &Model) -> GraphStore {
-        GraphStore::open_in_memory().expect("open_in_memory")
+    fn init_test(_: &Model) -> Sut {
+        Sut {
+            store: GraphStore::open_in_memory().expect("open_in_memory"),
+            generated: Vec::new(),
+        }
     }
 
-    fn apply(mut store: GraphStore, model: &Model, _: Step) -> GraphStore {
+    fn apply(mut sut: Sut, model: &Model, _: Step) -> Sut {
         let applied = model.last.as_ref().expect("the model applied this step");
-        let before = clock_and_version(&store);
-        store.set_now(Some(applied.now));
-        let got = run(&mut store, &applied.op)
+        let before = clock_and_version(&sut.store);
+        sut.store.set_now(Some(applied.now));
+        let got = run(&mut sut, applied)
             .map(|event_id| event_id.0)
             .map_err(as_oracle_error);
-        assert_eq!(got, applied.expected, "{:?} at {}", applied.op, applied.now);
-        check_step(before, clock_and_version(&store), applied);
-        store
+        assert_eq!(got, applied.expected, "{applied:?}");
+        if let (Ok(event_id), Some(stand_in)) = (&got, omitted_id(applied)) {
+            learn(&mut sut, *event_id, stand_in);
+        }
+        check_step(before, clock_and_version(&sut.store), applied);
+        sut
     }
 
-    fn check_invariants(store: &GraphStore, model: &Model) {
-        let (nodes, edges, claims) = check_reads(store, &model.graph);
+    fn check_invariants(sut: &Sut, model: &Model) {
+        let (nodes, edges, claims) = check_reads(sut, &model.graph);
         check_graph(&nodes, &edges);
         check_claims(&claims, model.graph.last_recorded_at());
     }

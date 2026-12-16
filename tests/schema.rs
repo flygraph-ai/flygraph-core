@@ -285,28 +285,3 @@ fn wall_clock_is_recorded_and_clamped() {
     store.record_node("a", "node", Some("later")).expect("node");
     assert_eq!(store.last_recorded_at().expect("clock"), wall);
 }
-
-#[test]
-fn omitted_claim_ids_are_fresh_v4_uuids() {
-    let mut store = GraphStore::open_in_memory().expect("open");
-    store.set_now(Some(10));
-    store.record_node("a", "node", None).expect("node");
-    let acquired = store.acquire_claim("a", "alice", 50, None).expect("claim");
-    let first = store.active_claims().expect("claims").remove(0);
-    assert_eq!(
-        (first.event_id, first.claim_id.get_version_num()),
-        (acquired, 4)
-    );
-
-    let moved = store
-        .transfer_claim(first.claim_id, "bob", 90, None)
-        .expect("transfer");
-    let claims = store.active_claims().expect("claims");
-    assert_eq!(claims.len(), 1);
-    assert_eq!(
-        (claims[0].event_id, claims[0].holder.as_str()),
-        (moved, "bob")
-    );
-    assert_eq!(claims[0].claim_id.get_version_num(), 4);
-    assert_ne!(claims[0].claim_id, first.claim_id);
-}
