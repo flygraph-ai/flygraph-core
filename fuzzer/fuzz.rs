@@ -1,5 +1,5 @@
 // Differential harness: schema.sql (raw SQL, naive driver) vs tests/oracle.rs.
-#[path = "../oracle.rs"]
+#[path = "../tests/oracle.rs"]
 mod oracle;
 
 use oracle::{GraphState, StoreError, VocabAction, WriteOp};
@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA: &str = include_str!("../../src/schema.sql");
+const SCHEMA: &str = include_str!("../src/schema.sql");
 
 /// Where the on-disk modes put their databases: $FUZZ_DB_DIR, else a folder in the system temp dir.
 fn db_dir() -> String {

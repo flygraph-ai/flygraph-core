@@ -46,8 +46,8 @@ flamegraph.svg
 *~
 .DS_Store
 
-# Differential fuzzer build output (tests/fuzzer is its own package)
-/tests/fuzzer/target/
+# Differential fuzzer build output (fuzzer is its own package)
+/fuzzer/target/
 
 # Latency benchmark build output and data files (benches is its own package)
 /benches/target/
