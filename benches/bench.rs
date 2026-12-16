@@ -4,9 +4,9 @@
 //!   BEGIN IMMEDIATE; read last event; INSERT event (explicit id = last + 1); payload row(s); COMMIT
 //! with cached prepared statements. The workload is deterministic (fixed seed, pinned clock).
 //!
-//!   cargo run --release -- --run 1            one full run, appends to ../results/*.csv
-//!   cargo run --release -- --summarize        merge the runs into ../results/summary.csv and guard_cost.csv
-//! Options: --schema PATH (default <crate>/../../src/schema.sql, or $FGBENCH_SCHEMA), --out-dir DIR (../results),
+//!   cargo run --release -- --run 1            one full run, appends to ../tests/results/*.csv
+//!   cargo run --release -- --summarize        merge the runs into ../tests/results/summary.csv and guard_cost.csv
+//! Options: --schema PATH (default <crate>/../src/schema.sql, or $FGBENCH_SCHEMA), --out-dir DIR (../tests/results),
 //! --data-dir DIR (target/bench-data; put it on the disk you want measured), --samples N (100000),
 //! --sizes 1000,100000,1000000, --configs memory,wal_normal,wal_full, --full-budget-secs S (10),
 //! --sections write,notrigger,decomp,reject,read,batch,open,storage.
@@ -1235,12 +1235,12 @@ fn main() {
             .unwrap_or(d.to_string())
     };
     let flag = |k: &str| a.iter().any(|x| x == k);
-    let out_dir = arg("--out-dir", "../results");
+    let out_dir = arg("--out-dir", "../tests/results");
     if flag("--summarize") {
         return summarize(&out_dir);
     }
     let default_schema = std::env::var("FGBENCH_SCHEMA")
-        .unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/schema.sql").to_string());
+        .unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../src/schema.sql").to_string());
     let schema_path = arg("--schema", &default_schema);
     SCHEMA
         .set(
