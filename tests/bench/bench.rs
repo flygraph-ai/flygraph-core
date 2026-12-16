@@ -4,9 +4,9 @@
 //!   BEGIN IMMEDIATE; read last event; INSERT event (explicit id = last + 1); payload row(s); COMMIT
 //! with cached prepared statements. The workload is deterministic (fixed seed, pinned clock).
 //!
-//!   cargo run --release -- --run 1            one full run, appends to results/*.csv
-//!   cargo run --release -- --summarize        merge the runs into results/summary.csv and guard_cost.csv
-//! Options: --schema PATH (default <crate>/../../src/schema.sql, or $FGBENCH_SCHEMA), --out-dir DIR (results),
+//!   cargo run --release -- --run 1            one full run, appends to ../results/*.csv
+//!   cargo run --release -- --summarize        merge the runs into ../results/summary.csv and guard_cost.csv
+//! Options: --schema PATH (default <crate>/../../src/schema.sql, or $FGBENCH_SCHEMA), --out-dir DIR (../results),
 //! --data-dir DIR (target/bench-data; put it on the disk you want measured), --samples N (100000),
 //! --sizes 1000,100000,1000000, --configs memory,wal_normal,wal_full, --full-budget-secs S (10),
 //! --sections write,notrigger,decomp,reject,read,batch,open,storage.
@@ -371,7 +371,7 @@ const Q_RETK: &str = "INSERT INTO vocabulary_retirements (kind, event_id, versio
 const Q_NODE: &str = "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (?1, ?2, ?3, ?4)";
 const Q_EDGE: &str = "INSERT INTO edges (event_id, edge_id, src_node_id, dst_node_id, kind) VALUES (?1, ?2, ?3, ?4, ?5)";
 const Q_LEASE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, ?3, ?4, 'lease', ?5)";
-// tests/notes.md option 1: always offer a row, echoing the lease through scalar subqueries.
+// Always offer a row, echoing the lease through scalar subqueries.
 const Q_TOMB: &str =
     "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
      (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'lease'), \
@@ -1235,7 +1235,7 @@ fn main() {
             .unwrap_or(d.to_string())
     };
     let flag = |k: &str| a.iter().any(|x| x == k);
-    let out_dir = arg("--out-dir", "results");
+    let out_dir = arg("--out-dir", "../results");
     if flag("--summarize") {
         return summarize(&out_dir);
     }

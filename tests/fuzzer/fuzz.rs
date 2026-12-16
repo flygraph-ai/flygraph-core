@@ -379,7 +379,7 @@ fn map_err(raw: &str) -> Option<StoreError> {
     }
 }
 
-/// Known wording exceptions (notes.md): tombstone half of a transfer.
+/// Known wording exceptions: tombstone half of a transfer.
 fn known_wording(op: &WriteOp, sql: &StoreError, ora: &StoreError) -> bool {
     if !matches!(op, WriteOp::TransferClaim { .. }) {
         return false;
