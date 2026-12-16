@@ -1,5 +1,5 @@
-// Differential harness: schema.sql (raw SQL, naive driver) vs tests/oracle.rs.
-#[path = "../tests/oracle.rs"]
+// Differential harness: schema.sql (raw SQL, naive driver) vs tests/oracle/mod.rs.
+#[path = "../tests/oracle/mod.rs"]
 mod oracle;
 
 use oracle::{GraphState, StoreError, VocabAction, WriteOp};

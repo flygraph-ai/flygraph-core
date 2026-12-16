@@ -1,4 +1,4 @@
-# Differential fuzzer: src/schema.sql (raw SQL, naive driver) against tests/oracle.rs.
+# Differential fuzzer: src/schema.sql (raw SQL, naive driver) against tests/oracle/mod.rs.
 # A standalone package, kept out of the library crate so it adds no targets or dependencies to it.
 # Run from this directory:
 #   cargo run --release -- hand

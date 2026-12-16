@@ -1,4 +1,4 @@
-//! Differential state-machine test: `GraphStore` on real in-memory SQLite against `tests/oracle.rs`.
+//! Differential state-machine test: `GraphStore` on real in-memory SQLite against `tests/oracle/mod.rs`.
 //!
 //! Every generated write is applied to both. The result (event id, or error variant and message)
 //! must be equal, and after every step all five reads must equal the oracle's views, row for row
@@ -10,9 +10,10 @@
 //! the id the store generated is then read back and paired with the stand-in, and the pairing
 //! translates ids in both directions for the rest of the case.
 
-// tests/oracle.rs is read-only and three of its own tests exceed the cognitive-complexity threshold,
-// so it is compiled here as a module (Cargo.toml sets `autotests = false`) and the lint is allowed
-// on the `mod` line instead of inside the file. Its sharp-case suite still runs as `oracle::tests`.
+// tests/oracle/mod.rs is read-only and three of its own tests exceed the cognitive-complexity
+// threshold. It sits in a subdirectory so Cargo does not build it as a test target of its own, and
+// the lint is allowed on the `mod` line instead of inside the file. Its sharp-case suite still runs
+// as `oracle::tests`.
 #[allow(clippy::cognitive_complexity)]
 mod oracle;
 
