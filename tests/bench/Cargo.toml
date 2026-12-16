@@ -1,0 +1,21 @@
+# Latency baseline for src/schema.sql. Standalone on purpose: not a workspace member, so the library's
+# dependency set is untouched. Run with ./run.sh (see bench.rs header for options).
+[package]
+name = "fgbench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "fgbench"
+path = "bench.rs"
+
+[dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[workspace]

@@ -34,7 +34,7 @@ Keep the layout flat (max 2 directory levels; **no** `utils.rs`, `helpers.rs`, o
 
 | Step | Path | LOC Budget | Responsibility |
 |---|---|---|---|
-| **1** | `src/schema.sql` | ~150 LOC | Idempotent append-only tables (`IF NOT EXISTS`), `STRICT` mode, triggers, foreign keys, `active_*` and `event_clock` views, `INSERT OR IGNORE` Event `#1` seed, closing `application_id` / `user_version` format stamp |
+| **1** | `src/schema.sql` | ~200 lines | Idempotent append-only tables (`IF NOT EXISTS`), `STRICT` mode, triggers, foreign keys, the six read views (`active_vocabulary`, `vocabulary_version`, `active_nodes`, `active_edges`, `active_claims`, `event_clock`), the internal `event_payload` view the guards use, `INSERT OR IGNORE` Event `#1` seed, closing `application_id` / `user_version` format stamp |
 | **2** | `src/store.rs` & `src/lib.rs` | 300–550 LOC | Single `GraphStore` struct (`open`, `open_in_memory`) embedding `include_str!("schema.sql")`; thin `src/lib.rs` re-exporting the public API |
 | **3** | `tests/` | 300–600 LOC | `proptest-state-machine`, schema enforcement, and on-disk idempotent re-open tests |
 | **4** | *(Optional)* Separate crate / Cargo feature | Out of core | Any HTTP API or CLI must live in a separate binary crate or behind a non-default Cargo feature so library consumers pull zero extra deps |
@@ -66,7 +66,7 @@ All mutations run inside `TransactionBehavior::Immediate` (`BEGIN IMMEDIATE`), r
 6. `retire_claim(&mut self, claim_id: Uuid)`
 7. `transfer_claim(&mut self, old_claim_id: Uuid, new_holder: &str, new_expires_at: i64, new_claim_id: Option<Uuid>)` *(atomic retire + acquire for both renewal and handover)*
 
-**Event clock.** No write takes a time argument. Each write reads the wall clock (UTC epoch seconds) and records `max(latest recorded_at, now)`, so the clock is clamped rather than rejected. For tests only, `#[doc(hidden)] pub fn set_now(&mut self, now: Option<i64>)` pins the time source to a fixed value (`None` returns to the wall clock); the clamp still applies.
+**Event clock.** No write takes a time argument. Each write reads the wall clock (UTC epoch seconds) and records `max(latest recorded_at, now)`, so the clock is clamped rather than rejected. Event `#1` is the one exception: the schema seeds it at `recorded_at = 0` and never reads the wall clock itself. For tests only, `#[doc(hidden)] pub fn set_now(&mut self, now: Option<i64>)` pins the time source to a fixed value (`None` returns to the wall clock); the clamp still applies.
 
 ### The 5 Read Operations (`src/store.rs`)
 Each reads one view and returns rows newest first (`event_id DESC`), with its own `ORDER BY`:
@@ -100,7 +100,13 @@ A `claim_id` is stored as lowercase hyphenated text (`Uuid`'s default `Display` 
 ---
 
 ## 5. Non-Negotiable System Invariants
-These invariants are formally verified (Lean 4) and must be enforced by SQLite constraints/triggers and tested by `proptest`:
+These invariants must be enforced by SQLite constraints/triggers and tested by `proptest`. The Lean 4 model (`tests/flygraph-core.lean`) covers them only in part, so the schema and the tests carry the rest:
+
+- **Proved:** #1, #2, #4, and the seed lock of #3.
+- **Proved in a weaker form:** #5 — two active leases on one node must share a `claim_id`, which is "at most one" only together with #6.
+- **True of the model's `step`, with no theorem stating it:** the `+1` version step of #3, #6, #7.
+- **True by definition in the model:** #8 (a property of the `activeEdges` read) and #10 (`open_idempotent` says nothing about SQLite).
+- **Not modelled:** #9.
 
 1. **Strictly Append-Only:** Zero `UPDATE` or `DELETE` statements anywhere in the codebase. State changes append `"retired"`.
 2. **Monotonic Event Clock:** Every `Event` carries an authoritative UTC epoch timestamp (`recorded_at`) that never moves backward (`prev.recorded_at <= next.recorded_at`). All `Claim` expiry checks evaluate against this clock.
@@ -121,6 +127,7 @@ These invariants are formally verified (Lean 4) and must be enforced by SQLite c
 - **DO NOT** pass or return `serde_json::Value`, `HashMap`, `anyhow::Error`, or `Box<dyn Error>` in `src/`.
 - **DO NOT** wrap `rusqlite::Connection` in a `trait GraphRepository` or mock SQLite in `tests/`—always test against real SQLite.
 - **DO NOT** use `.unwrap()` or `.expect()` anywhere in `src/` (only permitted inside `tests/`).
+- **DO NOT** write comments of any kind in `src/`: no SQL `--` or `/* */`, no Rust `//`, `///`, or `//!`. Reasoning belongs in commit messages. `tests/` is exempt.
 - **DO NOT** hardcode runtime `V` kinds into Rust `enum`s or per-kind domain structs.
 - **DO NOT** build in-memory graph caches, custom indexes, or Rust event-replay loops.
 - **DO NOT** put worker loops, heartbeats, retry queues, or job execution logic inside the library.
@@ -145,7 +152,7 @@ cargo test
 | **Lint & Complexity (`clippy`)** | Zero warnings; `.unwrap()` and `.expect()` banned in `src/`; `cognitive-complexity-threshold = 10` in `clippy.toml` |
 | **Property-Based Suite (`proptest`)** | `proptest-state-machine` passes with **≥200 cases** against `Connection::open_in_memory()` verifying Invariants #1–#9 |
 | **Schema & Re-Open Tests** | Direct SQL `UPDATE`/`DELETE`/seed-retirement/clock-rewind/lease-overlap raise SQLite `ABORT`; opening the same temp DB file twice preserves exact `events` count and `V.version` (Invariant #10) |
-| **SQLite Versions** | `src/schema.sql` as locked (227 lines, `user_version = 1`) verified 2026-12-15 on SQLite 3.45.1 (init, re-open, guards) and on 3.55.0, which `rusqlite` 0.44 bundles (differential against `tests/oracle.rs`). 3.45.1 is the minimum supported version; nothing older is tested |
+| **SQLite Versions** | `src/schema.sql` as locked (199 lines, `user_version = 1`) verified 2026-12-16 on SQLite 3.45.1 (init, re-open, guards) and on 3.55.0, which `rusqlite` 0.44 bundles (differential against `tests/oracle.rs`). 3.45.1 is the minimum supported version; nothing older is tested |
 | **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output. Verified 2026-12-15 on Lean 4.37.0: core Lean only (no Mathlib, no Lake project), 4 theorems (`open_idempotent`, `init_wellFormed`, `step_is_append_only`, `step_preserves_wellFormed`), no `sorry`, only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`) |
 | **LOC Budget** | Core library stays within **800–1,500 LOC** (hard ceiling: **2,500 LOC**) |
 

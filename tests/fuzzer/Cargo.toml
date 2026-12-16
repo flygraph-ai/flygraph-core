@@ -1,0 +1,22 @@
+# Differential fuzzer: src/schema.sql (raw SQL, naive driver) against tests/oracle.rs.
+# A standalone package, kept out of the library crate so it adds no targets or dependencies to it.
+# Run from this directory:
+#   cargo run --release -- hand
+#   cargo run --release -- fuzz <seed0> <nseeds> <seqs> <max_len> <plain|weird|disk|diskweird>
+#   cargo run --release -- mutate [seqs]     (checks the fuzzer catches deliberately broken schemas)
+# Env: THREADS (default 1), SEED_T0 (replace Event #1's timestamp), FUZZ_DB_DIR (on-disk modes).
+[package]
+name = "flygraph-fuzzer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "fuzzer"
+path = "fuzz.rs"
+
+[dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[workspace]
