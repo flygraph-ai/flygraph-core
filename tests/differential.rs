@@ -1,12 +1,22 @@
 #[allow(clippy::cognitive_complexity)]
 mod oracle;
 
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
 use flygraph_core::{ClaimRow, EdgeRow, EventId, GraphStore, NodeRow, StoreError, Uuid};
-use oracle::{GraphState, WriteOp};
+use oracle::{GraphState, VocabAction, WriteOp};
 use proptest::prelude::*;
 use proptest::sample::select;
-use proptest::test_runner::{Config, FileFailurePersistence};
+use proptest::strategy::ValueTree;
+use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
+use rusqlite::{Connection, OpenFlags};
+
+const LEAN_MODEL: &str = include_str!("flygraph-core.lean");
+const LEAN_TRACE: &str = include_str!("flygraph-core-trace.lean");
+const LEAN_SEQUENCES: usize = 64;
 
 const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const EDGES: [&str; 3] = ["e1", "e2", "e3"];
@@ -18,6 +28,7 @@ const ROW_KINDS: [&str; 10] = [
 
 #[derive(Clone, Debug)]
 struct Step {
+    reopen: bool,
     dt: i64,
     op: WriteOp,
     probe: i64,
@@ -25,6 +36,7 @@ struct Step {
 
 #[derive(Clone, Debug)]
 struct Applied {
+    reopen: bool,
     now: i64,
     op: WriteOp,
     probe: i64,
@@ -146,16 +158,26 @@ impl ReferenceStateMachine for Model {
     fn transitions(model: &Model) -> BoxedStrategy<Step> {
         let graph = &model.graph;
         let op = prop_oneof![3 => vocabulary_ops(), 9 => graph_ops(graph), 7 => claim_ops(graph)];
-        (-3i64..=5, op, -6i64..=14)
-            .prop_map(|(dt, op, probe)| Step { dt, op, probe })
+        (proptest::bool::weighted(0.15), -3i64..=5, op, -6i64..=14)
+            .prop_map(|(reopen, dt, op, probe)| Step {
+                reopen,
+                dt,
+                op,
+                probe,
+            })
             .boxed()
     }
 
     fn apply(mut model: Model, step: &Step) -> Model {
         let now = model.graph.last_recorded_at() + step.dt;
         let op = resolve(step, now);
+        if step.reopen {
+            let graph = std::mem::take(&mut model.graph);
+            model.graph = GraphState::open_or_init(Some(graph), now);
+        }
         let expected = model.graph.apply(now, op.clone());
         model.last = Some(Applied {
+            reopen: step.reopen,
             now,
             op,
             probe: step.probe,
@@ -320,6 +342,26 @@ fn check_graph(nodes: &[NodeRow], edges: &[EdgeRow]) {
     }
 }
 
+fn apply_step(store: &mut GraphStore, model: &Model) {
+    let applied = model.last.as_ref().expect("the model applied this step");
+    let before = clock_and_version(store);
+    let got = run(store, applied)
+        .map(|event_id| event_id.0)
+        .map_err(as_oracle_error);
+    assert_eq!(got, applied.expected, "{applied:?}");
+    check_step(before, clock_and_version(store), applied);
+}
+
+fn check_store(store: &GraphStore, model: &Model) {
+    let graph = &model.graph;
+    let (nodes, edges) = check_reads(store, graph);
+    check_graph(&nodes, &edges);
+    let clock = graph.last_recorded_at();
+    let probe = model.last.as_ref().map_or(0, |applied| applied.probe);
+    check_claims_as_of(store, graph, clock);
+    check_claims_as_of(store, graph, clock + probe);
+}
+
 struct StoreUnderTest;
 
 impl StateMachineTest for StoreUnderTest {
@@ -331,24 +373,381 @@ impl StateMachineTest for StoreUnderTest {
     }
 
     fn apply(mut store: GraphStore, model: &Model, _: Step) -> GraphStore {
-        let applied = model.last.as_ref().expect("the model applied this step");
-        let before = clock_and_version(&store);
-        let got = run(&mut store, applied)
-            .map(|event_id| event_id.0)
-            .map_err(as_oracle_error);
-        assert_eq!(got, applied.expected, "{applied:?}");
-        check_step(before, clock_and_version(&store), applied);
+        apply_step(&mut store, model);
         store
     }
 
     fn check_invariants(store: &GraphStore, model: &Model) {
-        let graph = &model.graph;
-        let (nodes, edges) = check_reads(store, graph);
-        check_graph(&nodes, &edges);
-        let clock = graph.last_recorded_at();
-        let probe = model.last.as_ref().map_or(0, |applied| applied.probe);
-        check_claims_as_of(store, graph, clock);
-        check_claims_as_of(store, graph, clock + probe);
+        check_store(store, model);
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("flygraph-core-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        TempDir(dir)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join("graph.db")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct DiskStore {
+    store: GraphStore,
+    raw: Connection,
+    dir: TempDir,
+}
+
+fn rows<T>(
+    raw: &Connection,
+    sql: &str,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Vec<T> {
+    let mut statement = raw.prepare_cached(sql).expect(sql);
+    let rows = statement.query_map([], map).expect(sql);
+    rows.map(|row| row.expect(sql)).collect()
+}
+
+fn stored_vocab(raw: &Connection) -> Vec<oracle::VocabRow> {
+    let sql = "SELECT event_id, kind, 0, version FROM vocabulary \
+               UNION ALL SELECT event_id, kind, 1, version FROM vocabulary_retirements \
+               ORDER BY 1 DESC, 2 ASC";
+    rows(raw, sql, |row| {
+        let retired: bool = row.get(2)?;
+        Ok(oracle::VocabRow {
+            event_id: row.get(0)?,
+            kind: row.get(1)?,
+            action: if retired {
+                VocabAction::Retire
+            } else {
+                VocabAction::Add
+            },
+            version: row.get::<_, i64>(3)? as u64,
+        })
+    })
+}
+
+fn stored_graph(raw: &Connection) -> GraphState {
+    GraphState {
+        events: rows(
+            raw,
+            "SELECT event_id, recorded_at FROM events ORDER BY event_id DESC",
+            |row| {
+                Ok(oracle::EventRow {
+                    event_id: row.get(0)?,
+                    recorded_at: row.get(1)?,
+                })
+            },
+        ),
+        vocab: stored_vocab(raw),
+        nodes: rows(
+            raw,
+            "SELECT event_id, node_id, kind, value FROM nodes ORDER BY event_id DESC",
+            |row| {
+                Ok(oracle::NodeRow {
+                    event_id: row.get(0)?,
+                    node_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    value: row.get(3)?,
+                })
+            },
+        ),
+        edges: rows(
+            raw,
+            "SELECT event_id, edge_id, src_node_id, dst_node_id, kind FROM edges \
+             ORDER BY event_id DESC",
+            |row| {
+                Ok(oracle::EdgeRow {
+                    event_id: row.get(0)?,
+                    edge_id: row.get(1)?,
+                    src_node_id: row.get(2)?,
+                    dst_node_id: row.get(3)?,
+                    kind: row.get(4)?,
+                })
+            },
+        ),
+        claims: rows(
+            raw,
+            "SELECT event_id, claim_id, node_id, holder, kind, expires_at FROM claims \
+             ORDER BY event_id DESC, kind ASC",
+            |row| {
+                Ok(oracle::ClaimRow {
+                    event_id: row.get(0)?,
+                    claim_id: row.get(1)?,
+                    node_id: row.get(2)?,
+                    holder: row.get(3)?,
+                    kind: row.get(4)?,
+                    expires_at: row.get(5)?,
+                })
+            },
+        ),
+    }
+}
+
+struct DiskStoreUnderTest;
+
+impl StateMachineTest for DiskStoreUnderTest {
+    type SystemUnderTest = DiskStore;
+    type Reference = Model;
+
+    fn init_test(_: &Model) -> DiskStore {
+        let dir = TempDir::new();
+        let store = GraphStore::open(dir.db()).expect("open");
+        let raw = Connection::open_with_flags(dir.db(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("raw open");
+        DiskStore { store, raw, dir }
+    }
+
+    fn apply(disk: DiskStore, model: &Model, _: Step) -> DiskStore {
+        let applied = model.last.as_ref().expect("the model applied this step");
+        let DiskStore { store, raw, dir } = disk;
+        let mut store = if applied.reopen {
+            drop(store);
+            GraphStore::open(dir.db()).expect("re-open")
+        } else {
+            store
+        };
+        apply_step(&mut store, model);
+        DiskStore { store, raw, dir }
+    }
+
+    fn check_invariants(disk: &DiskStore, model: &Model) {
+        check_store(&disk.store, model);
+        assert_eq!(stored_graph(&disk.raw), model.graph);
+    }
+}
+
+fn lean_text(text: &str) -> String {
+    format!("{text:?}")
+}
+
+fn lean_op(op: &WriteOp) -> String {
+    match op {
+        WriteOp::AddKind { kind } => format!("WriteOp.addKind {}", lean_text(kind)),
+        WriteOp::RetireKind { kind } => format!("WriteOp.retireKind {}", lean_text(kind)),
+        WriteOp::RecordNode {
+            node_id,
+            kind,
+            value,
+        } => format!(
+            "WriteOp.recordNode {} {} {}",
+            lean_text(node_id),
+            lean_text(kind),
+            value
+                .as_ref()
+                .map_or("none".to_string(), |v| format!("(some {})", lean_text(v)))
+        ),
+        WriteOp::RecordEdge {
+            edge_id,
+            src,
+            dst,
+            kind,
+        } => format!(
+            "WriteOp.recordEdge {} {} {} {}",
+            lean_text(edge_id),
+            lean_text(src),
+            lean_text(dst),
+            lean_text(kind)
+        ),
+        WriteOp::AcquireClaim {
+            node_id,
+            holder,
+            expires_at,
+            claim_id,
+        } => format!(
+            "WriteOp.acquireClaim {} {} ({expires_at}) {}",
+            lean_text(node_id),
+            lean_text(holder),
+            lean_text(claim_id)
+        ),
+        WriteOp::RetireClaim { claim_id } => {
+            format!("WriteOp.retireClaim {}", lean_text(claim_id))
+        }
+        WriteOp::TransferClaim {
+            old_claim_id,
+            new_holder,
+            new_expires_at,
+            new_claim_id,
+        } => format!(
+            "WriteOp.transferClaim {} {} ({new_expires_at}) {}",
+            lean_text(old_claim_id),
+            lean_text(new_holder),
+            lean_text(new_claim_id)
+        ),
+    }
+}
+
+fn render_error(error: &oracle::StoreError) -> String {
+    let variant = match error {
+        oracle::StoreError::InvariantViolation(_) => "InvariantViolation",
+        oracle::StoreError::ClaimConflict(_) => "ClaimConflict",
+        oracle::StoreError::NotFound(_) => "NotFound",
+        oracle::StoreError::Storage(_) => "Storage",
+    };
+    format!("error {variant} {error}")
+}
+
+fn render_node(row: &oracle::NodeRow) -> String {
+    let value = row
+        .value
+        .as_ref()
+        .map_or("none".to_string(), |v| format!("some {v}"));
+    format!("node {} {} {} {value}", row.event_id, row.node_id, row.kind)
+}
+
+fn render_edge(row: &oracle::EdgeRow) -> String {
+    format!(
+        "edge {} {} {} {} {}",
+        row.event_id, row.edge_id, row.src_node_id, row.dst_node_id, row.kind
+    )
+}
+
+fn render_claim(row: &oracle::ClaimRow) -> String {
+    format!(
+        "claim {} {} {} {} {} {}",
+        row.event_id, row.claim_id, row.node_id, row.holder, row.kind, row.expires_at
+    )
+}
+
+fn render_reads(graph: &GraphState, probe: i64, out: &mut Vec<String>) {
+    let clock = graph.last_recorded_at();
+    out.push(format!(
+        "head {} {clock} {}",
+        graph.last_event_id(),
+        graph.vocab_version()
+    ));
+    out.push(format!("kinds {}", graph.active_vocabulary().join(" ")));
+    out.extend(
+        graph
+            .active_nodes()
+            .iter()
+            .map(|row| format!("active {}", render_node(row))),
+    );
+    out.extend(
+        graph
+            .active_edges()
+            .iter()
+            .map(|row| format!("active {}", render_edge(row))),
+    );
+    for as_of in [clock, clock + probe] {
+        out.extend(
+            graph
+                .active_claims(as_of)
+                .iter()
+                .map(|row| format!("active {as_of} {}", render_claim(row))),
+        );
+    }
+}
+
+fn render_state(graph: &GraphState, out: &mut Vec<String>) {
+    out.extend(
+        graph
+            .events
+            .iter()
+            .map(|row| format!("event {} {}", row.event_id, row.recorded_at)),
+    );
+    out.extend(graph.vocab.iter().map(|row| {
+        let action = match row.action {
+            VocabAction::Add => "add",
+            VocabAction::Retire => "retire",
+        };
+        format!(
+            "vocab {} {} {action} {}",
+            row.event_id, row.kind, row.version
+        )
+    }));
+    out.extend(graph.nodes.iter().map(render_node));
+    out.extend(graph.edges.iter().map(render_edge));
+    out.extend(graph.claims.iter().map(render_claim));
+    out.push("end".to_string());
+}
+
+fn oracle_trace(mut model: Model, steps: &[Step], out: &mut Vec<String>) -> Vec<String> {
+    let mut lean_steps = Vec::new();
+    render_reads(&model.graph, 0, out);
+    for step in steps {
+        model = Model::apply(model, step);
+        let applied = model.last.as_ref().expect("the model applied this step");
+        lean_steps.push(format!(
+            "  ({}, {}, {}, {})",
+            applied.reopen,
+            applied.now,
+            applied.probe,
+            lean_op(&applied.op)
+        ));
+        out.push(match &applied.expected {
+            Ok(event_id) => format!("ok {event_id}"),
+            Err(error) => render_error(error),
+        });
+        render_reads(&model.graph, applied.probe, out);
+    }
+    render_state(&model.graph, out);
+    lean_steps
+}
+
+fn run_lean(source: &str) -> Vec<String> {
+    let mut lean = Command::new("lean")
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("lean must be on PATH");
+    let mut stdin = lean.stdin.take().expect("lean stdin");
+    let source = source.to_string();
+    let writer = std::thread::spawn(move || stdin.write_all(source.as_bytes()));
+    let output = lean.wait_with_output().expect("lean ran");
+    writer
+        .join()
+        .expect("writer thread")
+        .expect("lean read the source");
+    let text = String::from_utf8(output.stdout).expect("lean printed UTF-8");
+    assert!(output.status.success(), "lean failed:\n{text}");
+    text.lines().map(String::from).collect()
+}
+
+#[test]
+fn lean_model_agrees_with_oracle() {
+    let mut runner = TestRunner::default();
+    let strategy = Model::sequential_strategy(1..80);
+    let mut source = format!("{LEAN_MODEL}\n{LEAN_TRACE}\n");
+    let mut expected = Vec::new();
+    let mut sequences = Vec::new();
+    for _ in 0..LEAN_SEQUENCES {
+        let (model, steps, _) = strategy
+            .new_tree(&mut runner)
+            .expect("a generated sequence")
+            .current();
+        let start = expected.len();
+        let lean_steps = oracle_trace(model, &steps, &mut expected).join(",\n");
+        source.push_str(&format!(
+            "open GraphStoreSpec in\n#eval IO.println (\"\\n\".intercalate (trace 0 [\n{lean_steps}]))\n"
+        ));
+        sequences.push((start, lean_steps));
+    }
+    let got = run_lean(&source);
+    let diverged = (0..expected.len().max(got.len())).find(|&i| expected.get(i) != got.get(i));
+    if let Some(line) = diverged {
+        let (start, lean_steps) = sequences
+            .iter()
+            .rev()
+            .find(|(start, _)| *start <= line)
+            .expect("a sequence contains the line");
+        panic!(
+            "Lean and the oracle diverge at trace line {} of this sequence:\n  oracle: {:?}\n  lean:   {:?}\nsteps (reopen, now, probe, op):\n{lean_steps}",
+            line - start,
+            expected.get(line),
+            got.get(line)
+        );
     }
 }
 
@@ -363,4 +762,17 @@ prop_state_machine! {
 
     #[test]
     fn store_agrees_with_oracle(sequential 1..80 => StoreUnderTest);
+}
+
+prop_state_machine! {
+    #![proptest_config(Config {
+        cases: 128,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+            "proptest-regressions/differential.txt",
+        ))),
+        ..Config::default()
+    })]
+
+    #[test]
+    fn disk_store_agrees_with_oracle(sequential 1..80 => DiskStoreUnderTest);
 }
