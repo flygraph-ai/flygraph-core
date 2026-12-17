@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 
 use flygraph_core::{GraphStore, StoreError, Uuid};
 use rusqlite::{Connection, ErrorCode};
@@ -11,6 +12,9 @@ const TABLES: [&str; 6] = [
     "edges",
     "claims",
 ];
+
+const RACING_OPENS: usize = 8;
+const RACED_FILES: usize = 25;
 
 struct TempDir(PathBuf);
 
@@ -275,4 +279,41 @@ fn clock_starts_at_zero_and_is_clamped() {
         .record_node(5, "a", "node", Some("later"))
         .expect("node");
     assert_eq!(store.last_recorded_at().expect("clock"), 50);
+}
+
+fn race_first_open(path: &Path) -> Vec<GraphStore> {
+    let barrier = Barrier::new(RACING_OPENS);
+    std::thread::scope(|scope| {
+        let opens: Vec<_> = (0..RACING_OPENS)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    GraphStore::open(path)
+                })
+            })
+            .collect();
+        opens
+            .into_iter()
+            .map(|open| open.join().expect("open thread").expect("racing open"))
+            .collect()
+    })
+}
+
+#[test]
+fn concurrent_first_opens_create_one_store() {
+    for _ in 0..RACED_FILES {
+        let dir = TempDir::new();
+        let stores = race_first_open(&dir.db());
+        for store in &stores {
+            let vocabulary = store.vocabulary().expect("vocabulary");
+            assert_eq!(vocabulary.version, 1);
+            assert_eq!(vocabulary.kinds, ["lease", "link", "node", "retired"]);
+            assert_eq!(store.last_recorded_at().expect("clock"), 0);
+        }
+        let conn = raw(&dir.db());
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 1);
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM vocabulary"), 4);
+        assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
+        assert_eq!(scalar(&conn, "PRAGMA user_version"), 3);
+    }
 }
