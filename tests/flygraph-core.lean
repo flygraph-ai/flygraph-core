@@ -1,21 +1,10 @@
-/-!
-# GraphStoreSpec — Formal Specification of the Storage-First Event-Sourced Graph
-Matches AGENTS.md (6 Primitives, 7 Core Writes, 4 Errors, 10 Invariants).
-Logs are stored newest-first (head = latest append) so append-only proofs and
-latest-wins lookups are structural.
--/
-
 namespace GraphStoreSpec
-
--- ============================================================================
--- 1. Six Formal Primitives & Closed Error Enum
--- ============================================================================
 
 abbrev EventId   := Nat
 abbrev Timestamp := Int
 abbrev NodeId    := String
 abbrev EdgeId    := String
-abbrev ClaimId   := String   -- Models UUID v4
+abbrev ClaimId   := String
 abbrev Kind      := String
 
 def maxTs (a b : Timestamp) : Timestamp :=
@@ -75,11 +64,10 @@ structure ClaimRow where
   claimId   : ClaimId
   nodeId    : NodeId
   holder    : String
-  kind      : Kind       -- "lease" or "retired"
+  kind      : Kind
   expiresAt : Timestamp
   deriving DecidableEq, Repr
 
-/-- Strictly append-only storage state (newest rows at the head of each list). -/
 structure GraphState where
   events : List EventRow
   vocab  : List VocabRow
@@ -87,10 +75,6 @@ structure GraphState where
   edges  : List EdgeRow
   claims : List ClaimRow
   deriving DecidableEq, Repr
-
--- ============================================================================
--- 2. Bootstrapping (Event #1, V @ v1) & Idempotent Open
--- ============================================================================
 
 def GraphState.init (t0 : Timestamp) : GraphState :=
   { events := [{ eventId := 1, recordedAt := t0 }]
@@ -100,15 +84,10 @@ def GraphState.init (t0 : Timestamp) : GraphState :=
     edges  := []
     claims := [] }
 
-/-- Idempotent GraphStore::open: seeds Event #1 iff the store is empty. -/
 def GraphState.openOrInit (existing : Option GraphState) (t0 : Timestamp) : GraphState :=
   match existing with
   | some s => s
   | none   => GraphState.init t0
-
--- ============================================================================
--- 3. Derived Views (Pure SQL-View Equivalents, Zero Wall-Clock Calls)
--- ============================================================================
 
 def GraphState.lastEventId (s : GraphState) : EventId :=
   match s.events with
@@ -134,7 +113,6 @@ def GraphState.kindRetired (s : GraphState) (k : Kind) : Bool :=
 def GraphState.kindActive (s : GraphState) (k : Kind) : Bool :=
   s.kindExists k && !s.kindRetired k
 
-/-- active_vocabulary view -/
 def GraphState.activeVocabulary (s : GraphState) : List Kind :=
   (s.vocab.filter fun v => v.action == .add && !s.kindRetired v.kind).map (·.kind)
 
@@ -147,7 +125,6 @@ def GraphState.nodeRetired (s : GraphState) (nid : NodeId) : Bool :=
 def GraphState.nodeActive (s : GraphState) (nid : NodeId) : Bool :=
   s.nodeExists nid && !s.nodeRetired nid
 
-/-- Latest-wins per (node_id, kind) for non-retired nodes (grandfathers retired kinds). -/
 def GraphState.activeNodes (s : GraphState) : List NodeRow :=
   let rec go (seen : List (NodeId × Kind)) : List NodeRow → List NodeRow
     | [] => []
@@ -167,7 +144,6 @@ def GraphState.edgeRetired (s : GraphState) (eid : EdgeId) : Bool :=
 def GraphState.edgeEndpoints (s : GraphState) (eid : EdgeId) : Option (NodeId × NodeId) :=
   (s.edges.find? fun e => e.edgeId == eid).map fun e => (e.srcNodeId, e.dstNodeId)
 
-/-- active_edges view: latest non-retired edge whose src and dst are both active. -/
 def GraphState.activeEdges (s : GraphState) : List EdgeRow :=
   let rec go (seen : List EdgeId) : List EdgeRow → List EdgeRow
     | [] => []
@@ -189,17 +165,12 @@ def GraphState.claimExists (s : GraphState) (cid : ClaimId) : Bool :=
 def GraphState.claimRetired (s : GraphState) (cid : ClaimId) : Bool :=
   s.claims.any fun c => c.claimId == cid && c.kind == kRetired
 
-/-- active_claims(as_of): non-retired "lease" rows where as_of < expires_at. -/
 def GraphState.activeClaims (s : GraphState) (asOf : Timestamp) : List ClaimRow :=
   s.claims.filter fun c =>
     c.kind == kLease && !s.claimRetired c.claimId && asOf < c.expiresAt
 
 def GraphState.nodeHasActiveClaim (s : GraphState) (nid : NodeId) (t : Timestamp) : Bool :=
   (s.activeClaims t).any fun c => c.nodeId == nid
-
--- ============================================================================
--- 4. The 7 Allowed Core Write Operations
--- ============================================================================
 
 inductive WriteOp where
   | addKind       (kind : Kind)
@@ -211,7 +182,6 @@ inductive WriteOp where
   | transferClaim (oldClaimId : ClaimId) (newHolder : String) (newExpiresAt : Timestamp) (newClaimId : ClaimId)
   deriving DecidableEq, Repr
 
-/-- Clamped monotonic event clock: max(last_recorded_at, now). -/
 def nextEvent (s : GraphState) (now : Timestamp) : EventRow :=
   { eventId    := s.lastEventId + 1
     recordedAt := maxTs s.lastRecordedAt now }
@@ -221,7 +191,6 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
   let ev := nextEvent s now
   match op with
 
-  -- 1. add_kind
   | .addKind k =>
     if s.kindRetired k then
       .error (.invariantViolation "INVARIANT: cannot re-add retired kind")
@@ -232,7 +201,6 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
         { eventId := ev.eventId, kind := k, action := .add, version := s.vocabVersion + 1 }
       .ok (ev.eventId, { s with events := ev :: s.events, vocab := row :: s.vocab })
 
-  -- 2. retire_kind
   | .retireKind k =>
     if isSeedKind k then
       .error (.invariantViolation "INVARIANT: seed kind is permanently locked")
@@ -245,7 +213,6 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
         { eventId := ev.eventId, kind := k, action := .retire, version := s.vocabVersion + 1 }
       .ok (ev.eventId, { s with events := ev :: s.events, vocab := row :: s.vocab })
 
-  -- 3. record_node
   | .recordNode nid k val =>
     if !s.kindActive k then
       .error (.invariantViolation "INVARIANT: kind unknown or retired")
@@ -257,7 +224,6 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
       let row : NodeRow := { eventId := ev.eventId, nodeId := nid, kind := k, value := val }
       .ok (ev.eventId, { s with events := ev :: s.events, nodes := row :: s.nodes })
 
-  -- 4. record_edge
   | .recordEdge eid src dst k =>
     if !s.kindActive k then
       .error (.invariantViolation "INVARIANT: kind unknown or retired")
@@ -283,7 +249,6 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
         { eventId := ev.eventId, edgeId := eid, srcNodeId := src, dstNodeId := dst, kind := k }
       .ok (ev.eventId, { s with events := ev :: s.events, edges := row :: s.edges })
 
-  -- 5. acquire_claim
   | .acquireClaim nid holder exp cid =>
     if !s.nodeExists nid then
       .error (.notFound "NOT_FOUND: claim target node does not exist")
@@ -301,7 +266,6 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
           holder := holder, kind := kLease, expiresAt := exp }
       .ok (ev.eventId, { s with events := ev :: s.events, claims := row :: s.claims })
 
-  -- 6. retire_claim
   | .retireClaim cid =>
     match s.claimLease cid with
     | none =>
@@ -315,7 +279,6 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
             holder := old.holder, kind := kRetired, expiresAt := old.expiresAt }
         .ok (ev.eventId, { s with events := ev :: s.events, claims := row :: s.claims })
 
-  -- 7. transfer_claim (atomic retire + acquire under ONE shared EventId)
   | .transferClaim oldCid newHolder newExp newCid =>
     match s.claimLease oldCid with
     | none =>
@@ -342,28 +305,20 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
           events := ev :: s.events
           claims := acquireRow :: retireRow :: s.claims })
 
--- ============================================================================
--- 5. Formal System Invariants (Invariants 1–8 & 10)
--- ============================================================================
-
-/-- Invariant 2: Monotonic event IDs and non-decreasing recorded_at. -/
 def MonotonicClock : List EventRow → Prop
   | [] | [_] => True
   | e2 :: e1 :: rest =>
       e1.eventId < e2.eventId ∧ e1.recordedAt ≤ e2.recordedAt ∧ MonotonicClock (e1 :: rest)
 
-/-- Invariant 3: Seed kinds always present and never retired; version >= 1. -/
 def SeedLocked (s : GraphState) : Prop :=
   (∀ k ∈ seedKinds, s.kindExists k = true ∧ s.kindRetired k = false) ∧
   s.vocabVersion ≥ 1
 
-/-- Invariant 4: Every kind referenced in nodes, edges, and claims exists in vocab. -/
 def VocabIntegrity (s : GraphState) : Prop :=
   (∀ n ∈ s.nodes,  s.kindExists n.kind = true) ∧
   (∀ e ∈ s.edges,  s.kindExists e.kind = true) ∧
   (∀ c ∈ s.claims, s.kindExists c.kind = true)
 
-/-- Invariant 5: At any timestamp t >= last_recorded_at, each node_id has at most one active "lease". -/
 def ClaimMutualExclusion (s : GraphState) : Prop :=
   ∀ (t : Timestamp), s.lastRecordedAt ≤ t →
     ∀ (c1 c2 : ClaimRow),
@@ -372,12 +327,10 @@ def ClaimMutualExclusion (s : GraphState) : Prop :=
       c1.nodeId = c2.nodeId →
       c1.claimId = c2.claimId
 
-/-- Invariant 8: active_edges never returns a dangling edge. -/
 def NoDanglingActiveEdges (s : GraphState) : Prop :=
   ∀ e ∈ s.activeEdges,
     s.nodeActive e.srcNodeId = true ∧ s.nodeActive e.dstNodeId = true
 
-/-- Combined state invariant. -/
 structure WellFormed (s : GraphState) : Prop where
   monotonicClock : MonotonicClock s.events
   seedLocked     : SeedLocked s
@@ -385,17 +338,12 @@ structure WellFormed (s : GraphState) : Prop where
   claimMutex     : ClaimMutualExclusion s
   noDangling     : NoDanglingActiveEdges s
 
-/-- Invariant 1 (Append-Only): Every successful transition strictly extends logs. -/
 def IsAppendOnly (s s' : GraphState) : Prop :=
   (∃ p, s'.events = p ++ s.events) ∧
   (∃ p, s'.vocab  = p ++ s.vocab)  ∧
   (∃ p, s'.nodes  = p ++ s.nodes)  ∧
   (∃ p, s'.edges  = p ++ s.edges)  ∧
   (∃ p, s'.claims = p ++ s.claims)
-
--- ============================================================================
--- 6. Helper Lemmas
--- ============================================================================
 
 private theorem le_maxTs_left (a b : Timestamp) : a ≤ maxTs a b := by
   unfold maxTs
@@ -469,15 +417,9 @@ private theorem claimMutex_same_claims (s : GraphState) (now : Timestamp)
   simp only [GraphState.lastRecordedAt, nextEvent] at ht
   exact hm t (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c1 c2 hc1 hc2 hnode
 
--- ============================================================================
--- 7. Core Theorems (Zero sorrys)
--- ============================================================================
-
-/-- Invariant 10: Re-opening an existing store is a no-op. -/
 theorem open_idempotent (s : GraphState) (t : Timestamp) :
     GraphState.openOrInit (some s) t = s := rfl
 
-/-- Base Case: Event #1 seed state satisfies WellFormed. -/
 theorem init_wellFormed (t0 : Timestamp) : WellFormed (GraphState.init t0) := by
   refine ⟨trivial, ?_, ?_, ?_, noDangling_always _⟩
   · constructor
@@ -489,7 +431,6 @@ theorem init_wellFormed (t0 : Timestamp) : WellFormed (GraphState.init t0) := by
   · intro t _ c1 c2 hc1
     simp [GraphState.activeClaims, GraphState.init] at hc1
 
-/-- Invariant 1: Every valid step is strictly append-only. -/
 theorem step_is_append_only (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
     (h : step s now op = .ok (eid, s')) : IsAppendOnly s s' := by
   unfold step at h
@@ -506,7 +447,6 @@ theorem step_is_append_only (s s' : GraphState) (now : Timestamp) (op : WriteOp)
     | exact ⟨⟨[_], rfl⟩, ⟨[], rfl⟩, ⟨[], rfl⟩, ⟨[], rfl⟩, ⟨[_], rfl⟩⟩
     | exact ⟨⟨[_], rfl⟩, ⟨[], rfl⟩, ⟨[], rfl⟩, ⟨[], rfl⟩, ⟨[_, _], rfl⟩⟩
 
-/-- Primary Preservation Theorem: all 7 write operations preserve WellFormed. -/
 theorem step_preserves_wellFormed
     (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
     (hwf : WellFormed s) (hstep : step s now op = .ok (eid, s')) :
@@ -514,7 +454,6 @@ theorem step_preserves_wellFormed
   unfold step at hstep
   cases op with
 
-  -- 1. addKind
   | addKind k =>
     dsimp only at hstep
     split at hstep; · contradiction
@@ -534,7 +473,6 @@ theorem step_preserves_wellFormed
               fun e he => kindExists_cons_vocab s _ _ _ (hwf.vocabIntegrity.2.1 e he),
               fun c hc => kindExists_cons_vocab s _ _ _ (hwf.vocabIntegrity.2.2 c hc)⟩
 
-  -- 2. retireKind
   | retireKind k =>
     dsimp only at hstep
     split at hstep; · contradiction
@@ -566,7 +504,6 @@ theorem step_preserves_wellFormed
                 fun e he => kindExists_cons_vocab s _ _ _ (hwf.vocabIntegrity.2.1 e he),
                 fun c hc => kindExists_cons_vocab s _ _ _ (hwf.vocabIntegrity.2.2 c hc)⟩
 
-  -- 3. recordNode
   | recordNode nid k val =>
     dsimp only at hstep
     split at hstep; · contradiction
@@ -591,7 +528,6 @@ theorem step_preserves_wellFormed
       · exact hkex
       · exact hwf.vocabIntegrity.1 n hn'
 
-  -- 4. recordEdge
   | recordEdge eid' src dst k =>
     dsimp only at hstep
     split at hstep; · contradiction
@@ -615,7 +551,6 @@ theorem step_preserves_wellFormed
         · exact hkex
         · exact hwf.vocabIntegrity.2.1 e he'
 
-  -- 5. acquireClaim
   | acquireClaim nid holder exp cid =>
     dsimp only at hstep
     split at hstep; · contradiction
@@ -676,7 +611,6 @@ theorem step_preserves_wellFormed
           have ⟨h2t, _⟩ := toOld c2 h2m hc2
           exact hwf.claimMutex t (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c1 c2 h1t h2t hnode
 
-  -- 6. retireClaim
   | retireClaim cid =>
     dsimp only at hstep
     split at hstep; · contradiction
@@ -712,7 +646,6 @@ theorem step_preserves_wellFormed
             exact hr.2
         exact hwf.claimMutex t (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c1 c2 (toOld c1 hc1) (toOld c2 hc2) hnode
 
-  -- 7. transferClaim
   | transferClaim oldCid newHolder newExp newCid =>
     dsimp only at hstep
     split at hstep; · contradiction
