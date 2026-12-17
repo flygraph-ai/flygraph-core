@@ -1,13 +1,17 @@
 use std::fmt;
 use std::path::Path;
+use std::thread::sleep;
+use std::time::Duration;
 
 use rusqlite::types::{ToSql, Type};
-use rusqlite::{Connection, Row, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Row, TransactionBehavior};
 pub use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x464C_5947;
 const USER_VERSION: i64 = 3;
+const WAL_ATTEMPTS: u32 = 500;
+const WAL_RETRY_PAUSE: Duration = Duration::from_millis(10);
 
 const READ_STAMP: &str = "SELECT (SELECT application_id FROM pragma_application_id), \
      (SELECT user_version FROM pragma_user_version), (SELECT COUNT(*) FROM sqlite_schema)";
@@ -131,9 +135,7 @@ impl GraphStore {
         let fresh = needs_schema(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(fail)?;
-        let journal_mode: String = conn
-            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-            .map_err(fail)?;
+        let journal_mode = enable_wal(&conn).map_err(fail)?;
         if journal_mode != "wal" && journal_mode != "memory" {
             return Err(StoreError::Storage(format!(
                 "STORAGE: journal_mode is {journal_mode}, expected wal"
@@ -313,6 +315,22 @@ impl GraphStore {
         payload(&tx, event_id).map_err(fail)?;
         tx.commit().map_err(fail)?;
         Ok(EventId(event_id))
+    }
+}
+
+fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
+    let mut attempts = 0;
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)) {
+            Err(error)
+                if attempts < WAL_ATTEMPTS
+                    && error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
+            {
+                attempts += 1;
+                sleep(WAL_RETRY_PAUSE);
+            }
+            result => return result,
+        }
     }
 }
 
