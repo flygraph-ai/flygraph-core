@@ -36,6 +36,7 @@ Keep the layout flat (max 2 directory levels; **no** `utils.rs`, `helpers.rs`, o
 |---|---|---|
 |`tests/flygraph-core.lean`| READ ONLY | Formal lean proof of graph algebra |
 |`tests/flygraph-core-lemmas.lean`| READ ONLY | Lemmas about the model's `step`; compiles only together with the model (Section 6) |
+|`tests/flygraph-core-trace.lean`| EDITABLE | Prints the model's `step` results and reads for comparison with the oracle; compiles only together with the model. Change its output format and the renderer in `tests/differential.rs` together |
 |`tests/oracle/mod.rs`| READ ONLY | oracle implementation of lean proof, do not call from src or modify file |
 
 ---
@@ -79,7 +80,7 @@ cargo test
 | **Packaging** | `src/schema.sql` is embedded at compile time and included in `cargo package --list` |
 | **Formatting (`cargo fmt`)** | 100% formatted with zero diff |
 | **Lint & Complexity (`clippy`)** | Zero warnings; `.unwrap()` and `.expect()` banned in `src/`; `cognitive-complexity-threshold = 10` in `clippy.toml` |
-| **Property-Based Suite (`proptest`)** | `proptest-state-machine` passes with **≥200 cases**, comparing `GraphStore::open_in_memory()` with `tests/oracle/mod.rs` at every step |
+| **Property-Based Suite (`proptest`)** | One generated step strategy drives three comparisons with `tests/oracle/mod.rs`, each checked at every step: `GraphStore::open_in_memory()` (**≥200 cases**); an on-disk `GraphStore` re-opened mid-sequence, comparing stored rows as well as reads (**≥100 cases**); and the Lean model run through `tests/flygraph-core-trace.lean` (**≥50 sequences**) |
 | **Schema & Re-Open Tests** | Direct SQL `UPDATE`/`DELETE`/seed-retirement/clock-rewind/lease-overlap are rejected by the schema; opening the same temp DB file twice preserves exact `events` count and `V.version` |
 | **SQLite Versions** | `src/schema.sql` must run on SQLite 3.45.1, the minimum supported version. `cargo test` exercises only the version `rusqlite` bundles, so a schema change needs a separate check on 3.45.1 |
 | **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output, and so does `cat tests/flygraph-core.lean tests/flygraph-core-lemmas.lean \| lean --stdin`; the lemma file reopens the model's namespace and does not compile on its own. Core Lean only (no Mathlib, no Lake project), no `sorry`, and only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`) |
