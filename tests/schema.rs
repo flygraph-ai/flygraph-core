@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use flygraph_core::{GraphStore, StoreError};
+use flygraph_core::{GraphStore, StoreError, Uuid};
 use rusqlite::{Connection, ErrorCode};
-use uuid::Uuid;
 
 const TABLES: [&str; 6] = [
     "events",
@@ -35,14 +34,17 @@ impl Drop for TempDir {
 
 fn populate(path: &Path) {
     let mut store = GraphStore::open(path).expect("open");
-    store.set_now(Some(100));
-    store.add_kind("task").expect("add_kind");
-    store.add_kind("draft").expect("add_kind");
-    store.retire_kind("draft").expect("retire_kind");
-    store.record_node("a", "node", Some("alpha")).expect("node");
-    store.record_node("b", "task", None).expect("node");
-    store.record_edge("e", "a", "b", "link").expect("edge");
-    store.acquire_claim("a", "alice", 500, None).expect("claim");
+    store.add_kind(100, "task").expect("add_kind");
+    store.add_kind(100, "draft").expect("add_kind");
+    store.retire_kind(100, "draft").expect("retire_kind");
+    store
+        .record_node(100, "a", "node", Some("alpha"))
+        .expect("node");
+    store.record_node(100, "b", "task", None).expect("node");
+    store.record_edge(100, "e", "a", "b", "link").expect("edge");
+    store
+        .acquire_claim(100, "a", "alice", 500, Uuid::new_v4())
+        .expect("claim");
 }
 
 fn raw(path: &Path) -> Connection {
@@ -189,12 +191,13 @@ fn snapshot(store: &GraphStore) -> (i64, i64, usize, usize, usize) {
         vocabulary.kinds,
         ["task", "lease", "link", "node", "retired"]
     );
+    let clock = store.last_recorded_at().expect("clock");
     (
         vocabulary.version,
-        store.last_recorded_at().expect("clock"),
+        clock,
         store.active_nodes().expect("nodes").len(),
         store.active_edges().expect("edges").len(),
-        store.active_claims().expect("claims").len(),
+        store.active_claims(clock).expect("claims").len(),
     )
 }
 
@@ -231,7 +234,7 @@ fn store_file_is_stamped_and_in_wal_mode() {
         .expect("journal_mode");
     assert_eq!(mode, "wal");
     assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-    assert_eq!(scalar(&conn, "PRAGMA user_version"), 2);
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 3);
 }
 
 #[test]
@@ -243,7 +246,7 @@ fn open_rejects_files_it_did_not_stamp() {
         .expect("foreign schema");
     let future = dir.0.join("future.db");
     raw(&future)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 3")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 4")
         .expect("future stamp");
     let junk = dir.0.join("junk.db");
     std::fs::write(&junk, [0x5A_u8; 4096]).expect("junk file");
@@ -263,13 +266,13 @@ fn open_rejects_files_it_did_not_stamp() {
 }
 
 #[test]
-fn wall_clock_is_recorded_and_clamped() {
+fn clock_starts_at_zero_and_is_clamped() {
     let mut store = GraphStore::open_in_memory().expect("open");
     assert_eq!(store.last_recorded_at().expect("clock"), 0);
-    store.record_node("a", "node", None).expect("node");
-    let wall = store.last_recorded_at().expect("clock");
-    assert!(wall > 1_700_000_000, "wall clock was not read: {wall}");
-    store.set_now(Some(5));
-    store.record_node("a", "node", Some("later")).expect("node");
-    assert_eq!(store.last_recorded_at().expect("clock"), wall);
+    store.record_node(50, "a", "node", None).expect("node");
+    assert_eq!(store.last_recorded_at().expect("clock"), 50);
+    store
+        .record_node(5, "a", "node", Some("later"))
+        .expect("node");
+    assert_eq!(store.last_recorded_at().expect("clock"), 50);
 }

@@ -73,11 +73,14 @@ SELECT e.event_id, e.edge_id, e.src_node_id, e.dst_node_id, e.kind FROM edges e
 CREATE VIEW event_clock AS
 SELECT recorded_at FROM events ORDER BY event_id DESC LIMIT 1;
 
-CREATE VIEW active_claims AS
+CREATE VIEW unretired_leases AS
 SELECT c.event_id, c.claim_id, c.node_id, c.holder, c.kind, c.expires_at FROM claims c
  WHERE c.kind = 'lease'
-   AND NOT EXISTS (SELECT 1 FROM claims WHERE claim_id = c.claim_id AND kind = 'retired')
-   AND c.expires_at > (SELECT recorded_at FROM events ORDER BY event_id DESC LIMIT 1)
+   AND NOT EXISTS (SELECT 1 FROM claims WHERE claim_id = c.claim_id AND kind = 'retired');
+
+CREATE VIEW active_claims AS
+SELECT c.event_id, c.claim_id, c.node_id, c.holder, c.kind, c.expires_at FROM unretired_leases c
+ WHERE c.expires_at > (SELECT recorded_at FROM events ORDER BY event_id DESC LIMIT 1)
  ORDER BY c.event_id DESC;
 
 CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'INVARIANT: events is append-only'); END;
@@ -161,4 +164,4 @@ INSERT INTO events (event_id, recorded_at) VALUES (1, 0);
 INSERT INTO vocabulary (kind, event_id, version) VALUES ('retired', 1, 1), ('node', 1, 1), ('link', 1, 1), ('lease', 1, 1);
 
 PRAGMA application_id = 0x464C5947;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;

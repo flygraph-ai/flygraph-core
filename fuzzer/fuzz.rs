@@ -856,8 +856,8 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         (
             "active_claims >= clock",
-            "AND c.expires_at > (SELECT recorded_at FROM events ORDER BY event_id DESC LIMIT 1)",
-            "AND c.expires_at >= (SELECT recorded_at FROM events ORDER BY event_id DESC LIMIT 1)",
+            "WHERE c.expires_at > (SELECT recorded_at FROM events ORDER BY event_id DESC LIMIT 1)",
+            "WHERE c.expires_at >= (SELECT recorded_at FROM events ORDER BY event_id DESC LIMIT 1)",
         ),
         (
             "active_nodes order ASC",

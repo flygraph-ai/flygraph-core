@@ -1,14 +1,13 @@
 use std::fmt;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{ToSql, Type};
 use rusqlite::{Connection, Row, TransactionBehavior};
-use uuid::Uuid;
+pub use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x464C_5947;
-const USER_VERSION: i64 = 2;
+const USER_VERSION: i64 = 3;
 
 const READ_STAMP: &str = "SELECT (SELECT application_id FROM pragma_application_id), \
      (SELECT user_version FROM pragma_user_version), (SELECT COUNT(*) FROM sqlite_schema)";
@@ -53,7 +52,7 @@ const SELECT_EDGES: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, 
      FROM active_edges ORDER BY event_id DESC";
 
 const SELECT_CLAIMS: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
-     FROM active_claims ORDER BY event_id DESC";
+     FROM unretired_leases WHERE expires_at > ?1 ORDER BY event_id DESC";
 
 const SELECT_CLOCK: &str = "SELECT recorded_at FROM event_clock";
 
@@ -117,7 +116,6 @@ pub struct ClaimRow {
 #[derive(Debug)]
 pub struct GraphStore {
     conn: Connection,
-    now: Option<i64>,
 }
 
 impl GraphStore {
@@ -150,39 +148,42 @@ impl GraphStore {
             }
             tx.commit().map_err(fail)?;
         }
-        Ok(Self { conn, now: None })
+        Ok(Self { conn })
     }
 
-    #[doc(hidden)]
-    pub fn set_now(&mut self, now: Option<i64>) {
-        self.now = now;
+    pub fn add_kind(&mut self, now: i64, kind: &str) -> Result<EventId, StoreError> {
+        self.append(now, |conn, event_id| {
+            exec(conn, INSERT_KIND, &[&event_id, &kind])
+        })
     }
 
-    pub fn add_kind(&mut self, kind: &str) -> Result<EventId, StoreError> {
-        self.append(|conn, event_id| exec(conn, INSERT_KIND, &[&event_id, &kind]))
-    }
-
-    pub fn retire_kind(&mut self, kind: &str) -> Result<EventId, StoreError> {
-        self.append(|conn, event_id| exec(conn, INSERT_KIND_RETIREMENT, &[&event_id, &kind]))
+    pub fn retire_kind(&mut self, now: i64, kind: &str) -> Result<EventId, StoreError> {
+        self.append(now, |conn, event_id| {
+            exec(conn, INSERT_KIND_RETIREMENT, &[&event_id, &kind])
+        })
     }
 
     pub fn record_node(
         &mut self,
+        now: i64,
         node_id: &str,
         kind: &str,
         value: Option<&str>,
     ) -> Result<EventId, StoreError> {
-        self.append(|conn, event_id| exec(conn, INSERT_NODE, &[&event_id, &node_id, &kind, &value]))
+        self.append(now, |conn, event_id| {
+            exec(conn, INSERT_NODE, &[&event_id, &node_id, &kind, &value])
+        })
     }
 
     pub fn record_edge(
         &mut self,
+        now: i64,
         edge_id: &str,
         src_node_id: &str,
         dst_node_id: &str,
         kind: &str,
     ) -> Result<EventId, StoreError> {
-        self.append(|conn, event_id| {
+        self.append(now, |conn, event_id| {
             exec(
                 conn,
                 INSERT_EDGE,
@@ -193,13 +194,14 @@ impl GraphStore {
 
     pub fn acquire_claim(
         &mut self,
+        now: i64,
         node_id: &str,
         holder: &str,
         expires_at: i64,
-        claim_id: Option<Uuid>,
+        claim_id: Uuid,
     ) -> Result<EventId, StoreError> {
-        let claim_id = claim_id.unwrap_or_else(Uuid::new_v4).to_string();
-        self.append(|conn, event_id| {
+        let claim_id = claim_id.to_string();
+        self.append(now, |conn, event_id| {
             exec(
                 conn,
                 INSERT_LEASE,
@@ -208,21 +210,24 @@ impl GraphStore {
         })
     }
 
-    pub fn retire_claim(&mut self, claim_id: Uuid) -> Result<EventId, StoreError> {
+    pub fn retire_claim(&mut self, now: i64, claim_id: Uuid) -> Result<EventId, StoreError> {
         let claim_id = claim_id.to_string();
-        self.append(|conn, event_id| exec(conn, INSERT_TOMBSTONE, &[&event_id, &claim_id]))
+        self.append(now, |conn, event_id| {
+            exec(conn, INSERT_TOMBSTONE, &[&event_id, &claim_id])
+        })
     }
 
     pub fn transfer_claim(
         &mut self,
+        now: i64,
         old_claim_id: Uuid,
         new_holder: &str,
         new_expires_at: i64,
-        new_claim_id: Option<Uuid>,
+        new_claim_id: Uuid,
     ) -> Result<EventId, StoreError> {
         let old_claim_id = old_claim_id.to_string();
-        let new_claim_id = new_claim_id.unwrap_or_else(Uuid::new_v4).to_string();
-        self.append(|conn, event_id| {
+        let new_claim_id = new_claim_id.to_string();
+        self.append(now, |conn, event_id| {
             exec(conn, INSERT_TOMBSTONE, &[&event_id, &old_claim_id])?;
             exec(
                 conn,
@@ -244,13 +249,13 @@ impl GraphStore {
             .prepare_cached(SELECT_VERSION)
             .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
             .map_err(fail)?;
-        let kinds = select(&tx, SELECT_KINDS, |row| row.get(0))?;
+        let kinds = select(&tx, SELECT_KINDS, &[], |row| row.get(0))?;
         tx.commit().map_err(fail)?;
         Ok(VocabState { version, kinds })
     }
 
     pub fn active_nodes(&self) -> Result<Vec<NodeRow>, StoreError> {
-        select(&self.conn, SELECT_NODES, |row| {
+        select(&self.conn, SELECT_NODES, &[], |row| {
             Ok(NodeRow {
                 event_id: EventId(row.get(0)?),
                 node_id: row.get(1)?,
@@ -261,7 +266,7 @@ impl GraphStore {
     }
 
     pub fn active_edges(&self) -> Result<Vec<EdgeRow>, StoreError> {
-        select(&self.conn, SELECT_EDGES, |row| {
+        select(&self.conn, SELECT_EDGES, &[], |row| {
             Ok(EdgeRow {
                 event_id: EventId(row.get(0)?),
                 edge_id: row.get(1)?,
@@ -272,8 +277,8 @@ impl GraphStore {
         })
     }
 
-    pub fn active_claims(&self) -> Result<Vec<ClaimRow>, StoreError> {
-        select(&self.conn, SELECT_CLAIMS, |row| {
+    pub fn active_claims(&self, as_of: i64) -> Result<Vec<ClaimRow>, StoreError> {
+        select(&self.conn, SELECT_CLAIMS, &[&as_of], |row| {
             Ok(ClaimRow {
                 event_id: EventId(row.get(0)?),
                 claim_id: claim_id(row, 1)?,
@@ -294,14 +299,13 @@ impl GraphStore {
 
     fn append(
         &mut self,
+        now: i64,
         payload: impl FnOnce(&Connection, i64) -> rusqlite::Result<()>,
     ) -> Result<EventId, StoreError> {
-        let pinned = self.now;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(fail)?;
-        let now = pinned.unwrap_or_else(wall_clock);
         let event_id = tx
             .prepare_cached(INSERT_EVENT)
             .and_then(|mut statement| statement.query_row([now], |row| row.get(0)))
@@ -335,10 +339,11 @@ fn exec(conn: &Connection, sql: &str, params: &[&dyn ToSql]) -> rusqlite::Result
 fn select<T>(
     conn: &Connection,
     sql: &str,
+    params: &[&dyn ToSql],
     map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, StoreError> {
     let mut statement = conn.prepare_cached(sql).map_err(fail)?;
-    let rows = statement.query_map([], map).map_err(fail)?;
+    let rows = statement.query_map(params, map).map_err(fail)?;
     rows.collect::<rusqlite::Result<Vec<T>>>().map_err(fail)
 }
 
@@ -347,14 +352,6 @@ fn claim_id(row: &Row<'_>, index: usize) -> rusqlite::Result<Uuid> {
     Uuid::parse_str(&text).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
     })
-}
-
-fn wall_clock() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
-        .unwrap_or(0)
 }
 
 fn fail(error: rusqlite::Error) -> StoreError {
