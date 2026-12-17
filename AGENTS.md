@@ -28,12 +28,13 @@ Keep the layout flat (max 2 directory levels; **no** `utils.rs`, `helpers.rs`, o
 | Step | Path | Responsibility |
 |---|---|---|
 | **1** | `src/schema.sql` | Storage and everything the database enforces |
-| **2** | `src/store.rs` & `src/lib.rs` | Single `GraphStore` struct over the schema; `src/lib.rs` only re-exports |
+| **2** | `src/store.rs` & `src/lib.rs` | Single `GraphStore` struct over the schema; `src/lib.rs` only re-exports and includes `docs/guide.md` as the crate documentation |
 | **3** | `tests/` | `proptest-state-machine`, schema enforcement, and on-disk idempotent re-open tests |
 | **4** | *(Optional)* Separate crate / Cargo feature | Any HTTP API or CLI must live in a separate binary crate or behind a non-default Cargo feature so library consumers pull zero extra deps |
 
 | Path | EDIT | NOTE |
 |---|---|---|
+|`docs/guide.md`| EDITABLE | The usage guide, shown as the crate's rustdoc. State behaviour only as an asserted example, with a line or two of prose per section; `cargo test` runs the examples and requires every public item to appear in one |
 |`tests/flygraph-core.lean`| READ ONLY | Formal lean proof of graph algebra |
 |`tests/flygraph-core-lemmas.lean`| EDITABLE | Lemmas about the model's `step`. Prove here whatever the schema relies on that the model does not state; compiles only together with the model (Section 6) |
 |`tests/flygraph-core-trace.lean`| EDITABLE | Prints the model's `step` results and reads for comparison with the oracle; compiles only together with the model. Change its output format and the renderer in `tests/differential.rs` together |
