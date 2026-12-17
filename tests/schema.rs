@@ -15,6 +15,9 @@ const TABLES: [&str; 6] = [
 
 const RACING_OPENS: usize = 8;
 const RACED_FILES: usize = 25;
+const WRITERS: usize = 8;
+const WRITES_EACH: usize = 100;
+const CONTESTED_NODES: usize = 40;
 
 struct TempDir(PathBuf);
 
@@ -316,4 +319,77 @@ fn concurrent_first_opens_create_one_store() {
         assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
         assert_eq!(scalar(&conn, "PRAGMA user_version"), 3);
     }
+}
+
+fn write_and_contend(path: &Path, writer: usize, start: &Barrier) -> (Vec<i64>, usize) {
+    let mut store = GraphStore::open(path).expect("open");
+    let mut event_ids = Vec::new();
+    let mut won = 0;
+    start.wait();
+    for i in 0..WRITES_EACH {
+        let node = format!("w{writer}-{i}");
+        let written = store.record_node(2, &node, "node", Some("v"));
+        event_ids.push(written.expect("concurrent write").0);
+        if i >= CONTESTED_NODES {
+            continue;
+        }
+        let job = format!("job{i}");
+        match store.acquire_claim(2, &job, "worker", 1000, Uuid::new_v4()) {
+            Ok(event_id) => {
+                event_ids.push(event_id.0);
+                won += 1;
+            }
+            Err(StoreError::ClaimConflict(message)) => {
+                assert_eq!(message, "CONFLICT: node already holds an active lease");
+            }
+            Err(other) => panic!("contested claim: {other:?}"),
+        }
+    }
+    (event_ids, won)
+}
+
+#[test]
+fn concurrent_writers_are_serialized() {
+    let dir = TempDir::new();
+    let path = dir.db();
+    let mut setup = GraphStore::open(&path).expect("open");
+    for job in 0..CONTESTED_NODES {
+        let node = format!("job{job}");
+        setup.record_node(1, &node, "node", None).expect("node");
+    }
+    drop(setup);
+    let seeded = 1 + CONTESTED_NODES as i64;
+    let start = Barrier::new(WRITERS);
+    let results: Vec<(Vec<i64>, usize)> = std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || write_and_contend(path, writer, start))
+            })
+            .collect();
+        writers
+            .into_iter()
+            .map(|writer| writer.join().expect("writer thread"))
+            .collect()
+    });
+    let won: usize = results.iter().map(|(_, won)| won).sum();
+    assert_eq!(won, CONTESTED_NODES, "one winner per contested node");
+    let mut event_ids: Vec<i64> = results.into_iter().flat_map(|(ids, _)| ids).collect();
+    event_ids.sort();
+    let appended = (WRITERS * WRITES_EACH + CONTESTED_NODES) as i64;
+    let expected: Vec<i64> = (seeded + 1..=seeded + appended).collect();
+    assert_eq!(event_ids, expected, "event ids are contiguous and unique");
+
+    let store = GraphStore::open(&path).expect("re-open");
+    let claims = store.active_claims(2).expect("claims");
+    let mut claimed: Vec<&String> = claims.iter().map(|claim| &claim.node_id).collect();
+    claimed.sort();
+    claimed.dedup();
+    assert_eq!(claims.len(), CONTESTED_NODES);
+    assert_eq!(claimed.len(), CONTESTED_NODES);
+    let conn = raw(&path);
+    assert_eq!(
+        scalar(&conn, "SELECT COUNT(*) FROM events"),
+        seeded + appended
+    );
 }
