@@ -1,16 +1,3 @@
-//! Reference latency baseline for src/schema.sql: raw SQL through rusqlite, no store layer.
-//!
-//! Every write is the minimum a correct writer must do:
-//!   BEGIN IMMEDIATE; read last event; INSERT event (explicit id = last + 1); payload row(s); COMMIT
-//! with cached prepared statements. The workload is deterministic (fixed seed, pinned clock).
-//!
-//!   cargo run --release -- --run 1            one full run, appends to results/*.csv
-//!   cargo run --release -- --summarize        merge the runs into results/summary.csv and guard_cost.csv
-//! Options: --schema PATH (default <crate>/../src/schema.sql, or $FGBENCH_SCHEMA), --out-dir DIR (results),
-//! --data-dir DIR (target/bench-data; put it on the disk you want measured), --samples N (100000),
-//! --sizes 1000,100000,1000000, --configs memory,wal_normal,wal_full, --full-budget-secs S (10),
-//! --sections write,notrigger,decomp,reject,read,batch,open,storage.
-//! storage.csv is not a timing: it is where each history's bytes sit, per table and index, read from dbstat.
 use rusqlite::{backup::Backup, params, Connection, Error};
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -20,13 +7,12 @@ fn schema() -> &'static str {
     SCHEMA.get().expect("schema loaded")
 }
 const SEED: u64 = 0x464C_5947_2026_1215;
-const T0: i64 = 3_000_000_000; // pinned clock start (Event #1 is at time 0)
+const T0: i64 = 3_000_000_000;
 
 extern "C" {
     fn mallopt(param: i32, value: i32) -> i32;
 }
 
-// ------------------------------------------------------------------ rng / ids
 #[derive(Clone)]
 struct Rng(u64);
 impl Rng {
@@ -43,7 +29,6 @@ fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
-/// Deterministic UUID-v4-shaped text id (lowercase hyphenated), as a store would hold.
 fn uuid(i: u64, salt: u64) -> String {
     let a = mix(i ^ salt);
     let b = mix(a ^ 0xA5A5_5A5A_DEAD_BEEF);
@@ -66,7 +51,6 @@ fn cid(i: u64) -> String {
     uuid(i, 0x3333)
 }
 
-// ------------------------------------------------------------------ ops
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum K {
     AddKind,
@@ -105,7 +89,6 @@ enum Op {
     Transfer(String, String, i64, String),
 }
 
-/// Harness-side picture of the history, only to pick valid targets. Not part of what is measured.
 #[derive(Clone)]
 struct World {
     rng: Rng,
@@ -160,7 +143,6 @@ impl World {
         setup.push(op);
         (self.node_alive.len() - 1) as u32
     }
-    /// Next op of kind `k`; ops that must run first (untimed) are pushed to `setup`.
     fn gen(&mut self, k: K, setup: &mut Vec<Op>) -> Op {
         self.tick += 1;
         if self.tick % 64 == 0 {
@@ -196,7 +178,7 @@ impl World {
                 Op::Node(nid(i), self.kind("node"), Some(v))
             }
             K::NodeRetire => {
-                let op = self.gen(K::NodeNew, setup); // keeps the live population constant
+                let op = self.gen(K::NodeNew, setup);
                 setup.push(op);
                 let i = self.node(setup);
                 self.node_alive[i as usize] = false;
@@ -310,7 +292,7 @@ impl World {
                     let i = self.rng.below(self.claims.len());
                     let (_, n, e) = self.claims[i];
                     if e <= self.now || !self.node_alive[n as usize] {
-                        self.claims.swap_remove(i); // expired or orphaned: stays unretired in the history
+                        self.claims.swap_remove(i);
                         continue;
                     }
                     pick = Some(i);
@@ -338,7 +320,6 @@ impl World {
             }
         }
     }
-    /// Mixed "realistic" history: mostly node/edge re-records and claim churn.
     fn history_kind(&mut self) -> K {
         if self.node_alive.len() < 16 {
             return K::NodeNew;
@@ -359,7 +340,6 @@ impl World {
     }
 }
 
-// ------------------------------------------------------------------ the writer
 const Q_BEGIN: &str = "BEGIN IMMEDIATE";
 const Q_COMMIT: &str = "COMMIT";
 const Q_LAST: &str = "SELECT event_id, recorded_at FROM events ORDER BY event_id DESC LIMIT 1";
@@ -371,7 +351,6 @@ const Q_RETK: &str = "INSERT INTO vocabulary_retirements (kind, event_id, versio
 const Q_NODE: &str = "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (?1, ?2, ?3, ?4)";
 const Q_EDGE: &str = "INSERT INTO edges (event_id, edge_id, src_node_id, dst_node_id, kind) VALUES (?1, ?2, ?3, ?4, ?5)";
 const Q_LEASE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, ?3, ?4, 'lease', ?5)";
-// Always offer a row, echoing the lease through scalar subqueries.
 const Q_TOMB: &str =
     "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
      (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'lease'), \
@@ -414,7 +393,6 @@ fn payload(c: &Connection, e: i64, op: &Op) -> Result<(), Error> {
     Ok(())
 }
 
-/// One full write. seg = [begin, event (read last + insert), payload, commit] in ns.
 fn write(
     c: &Connection,
     now: i64,
@@ -443,7 +421,6 @@ fn write(
     r
 }
 
-// ------------------------------------------------------------------ environments
 #[derive(Clone, Copy, PartialEq)]
 enum Cfg {
     Mem,
@@ -462,8 +439,8 @@ impl Cfg {
 
 struct Env<'a> {
     cfg: Cfg,
-    base: &'a Connection, // in-memory history
-    base_file: String,    // page-identical copy on disk
+    base: &'a Connection,
+    base_file: String,
     work: String,
 }
 fn rm(p: &str) {
@@ -488,7 +465,6 @@ fn pragmas(c: &Connection, cfg: Cfg) {
     c.set_prepared_statement_cache_capacity(64);
 }
 impl Env<'_> {
-    /// A fresh copy of the base history under this configuration.
     fn fresh(&self, drop_triggers: bool) -> Connection {
         let c = if self.cfg == Cfg::Mem {
             let mut c = Connection::open_in_memory().unwrap();
@@ -500,7 +476,7 @@ impl Env<'_> {
         } else {
             rm(&self.work);
             std::fs::copy(&self.base_file, &self.work).unwrap();
-            std::fs::File::open(&self.work).unwrap().sync_all().unwrap(); // keep copy writeback out of the timings
+            std::fs::File::open(&self.work).unwrap().sync_all().unwrap();
             Connection::open(&self.work).unwrap()
         };
         pragmas(&c, self.cfg);
@@ -520,7 +496,6 @@ impl Env<'_> {
     }
 }
 
-// ------------------------------------------------------------------ output
 struct Out {
     lat: std::fs::File,
     dec: std::fs::File,
@@ -564,7 +539,6 @@ fn open_csv(path: &str, header: &str) -> std::fs::File {
     f
 }
 impl Out {
-    /// latency.csv: whole-operation latencies.
     fn lat(&mut self, section: &str, op: &str, variant: &str, v: &mut [u32], rows: Option<usize>) {
         if v.is_empty() {
             return;
@@ -593,7 +567,6 @@ impl Out {
         println!("{line}");
         writeln!(self.lat, "{line}").unwrap();
     }
-    /// decomposition.csv: per-statement parts, and the same writes with every trigger dropped.
     fn dec(&mut self, schema: &str, op: &str, variant: &str, part: &str, v: &mut [u32]) {
         if v.is_empty() {
             return;
@@ -608,10 +581,9 @@ impl Out {
     }
 }
 
-// ------------------------------------------------------------------ measurements
 struct Plan {
     samples: usize,
-    budget: Duration, // per op, measured time only
+    budget: Duration,
 }
 
 fn run_setup(c: &Connection, w: &World, setup: &mut Vec<Op>) {
@@ -621,7 +593,6 @@ fn run_setup(c: &Connection, w: &World, setup: &mut Vec<Op>) {
     }
 }
 
-/// Seven writes (11 variants), one txn per op, on fresh copies of the base. Returns total + 4 segments.
 fn measure_write(
     env: &Env,
     world: &World,
@@ -664,7 +635,6 @@ fn measure_write(
     out
 }
 
-/// Informational ceiling: `b` ops per transaction. Sample = (BEGIN + sum of the ops + COMMIT) / b.
 fn measure_batch(
     env: &Env,
     world: &World,
@@ -687,7 +657,7 @@ fn measure_batch(
         for _ in 0..b {
             let op = w.gen(k, &mut setup);
             for s in setup.drain(..) {
-                let e = event(&c, w.now, false).unwrap(); // prerequisite, inside the txn but untimed
+                let e = event(&c, w.now, false).unwrap();
                 payload(&c, e, &s).unwrap();
             }
             let t = Instant::now();
@@ -725,13 +695,11 @@ fn expect_reject(c: &Connection, now: i64, op: &Op, msg: &str, n: usize, v: &mut
     }
 }
 
-/// One representative guard rejection per operation: BEGIN IMMEDIATE; event; payload raises; ROLLBACK.
 fn measure_rejects(env: &Env, world: &World, n: usize, out: &mut Out) {
     let c = env.fresh(false);
     let mut w = world.clone();
     let mut seg = [0u32; 4];
     let mut go = |op: Op| write(&c, w.now, Some(&op), false, &mut seg).unwrap();
-    // fixtures: one user kind, a retired node, a leased node, a retired claim
     go(Op::AddKind("bench-kind".into()));
     go(Op::Node("bench-dead".into(), "node".into(), None));
     go(Op::Node("bench-dead".into(), "retired".into(), None));
@@ -881,7 +849,6 @@ fn measure_reads(env: &Env, out: &mut Out) {
                 let mut st = c.prepare_cached(sql).unwrap();
                 let n = st.column_count();
                 let mut r = st.query([]).unwrap();
-                // materialise every column the way a row struct would (owned String / i64 / Option<String>)
                 let mut got: Vec<Vec<rusqlite::types::Value>> = Vec::new();
                 while let Some(row) = r.next().unwrap() {
                     got.push(
@@ -947,7 +914,7 @@ fn measure_open(cfg: Cfg, dir: &str, stamped: &str, out: &mut Out) {
     let copy = format!("{dir}/stamped.db");
     rm(&copy);
     std::fs::copy(stamped, &copy).unwrap();
-    pragmas(&Connection::open(&copy).unwrap(), cfg); // leave it in WAL mode, closed cleanly
+    pragmas(&Connection::open(&copy).unwrap(), cfg);
     for i in 0..2100 {
         let t = Instant::now();
         let c = Connection::open(&copy).unwrap();
@@ -1001,11 +968,7 @@ fn build_history(size: i64) -> (Connection, World) {
     (c, w)
 }
 
-// ------------------------------------------------------------------ storage.csv
 const STO_HEADER: &str = "run,prior_events,object,type,rows,pages,bytes,payload_bytes,unused_bytes,bytes_per_row,pct_of_file";
-/// Bytes per table and index of one history, from the dbstat virtual table (a read: it adds nothing to the
-/// schema). The history is as the writes left it, not vacuumed. `TOTAL` is the whole file, free pages included,
-/// and its rows are events, so its bytes_per_row is bytes per event.
 fn storage_report(c: &Connection, f: &mut std::fs::File, run: u32, size: i64) {
     let one = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
     let file = one("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size");
@@ -1062,7 +1025,6 @@ fn storage_report(c: &Connection, f: &mut std::fs::File, run: u32, size: i64) {
     );
 }
 
-// ------------------------------------------------------------------ environment.csv
 fn sh(cmd: &str) -> String {
     std::process::Command::new("sh")
         .args(["-c", cmd])
@@ -1134,7 +1096,6 @@ fn write_environment(
     }
 }
 
-// ------------------------------------------------------------------ summary across runs
 fn median(v: &mut Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
@@ -1149,7 +1110,6 @@ fn summarize(dir: &str) {
             .map(|l| l.split(',').map(|s| s.to_string()).collect())
             .collect()
     };
-    // latency.csv -> summary.csv (median of the per-run percentiles, with the run-to-run spread of p50)
     let mut order = Vec::new();
     let mut groups: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
     for r in read("latency.csv") {
@@ -1194,7 +1154,6 @@ fn summarize(dir: &str) {
         )
         .unwrap();
     }
-    // decomposition.csv -> guard_cost.csv (guarded minus trigger-free, median-of-runs p50 of the whole write)
     let mut tot: BTreeMap<String, BTreeMap<String, Vec<f64>>> = BTreeMap::new();
     let mut order = Vec::new();
     for r in read("decomposition.csv") {
@@ -1271,10 +1230,9 @@ fn main() {
     );
     let want = |s: &str| sections.split(',').any(|x| x == s);
     if !flag("--no-mallopt") {
-        // glibc: stop heap trim/grow ping-pong (brk per transaction), which can double latency in phases.
         unsafe {
-            mallopt(-1, 1 << 30); // M_TRIM_THRESHOLD
-            mallopt(-2, 64 << 20); // M_TOP_PAD
+            mallopt(-1, 1 << 30);
+            mallopt(-2, 64 << 20);
         }
     }
     std::fs::create_dir_all(&dir).unwrap();
@@ -1348,7 +1306,6 @@ fn main() {
             };
             let parts = ["begin", "event", "payload", "commit"];
 
-            // 1. the seven writes on the real schema, with per-statement parts
             for (i, (k, op, var)) in ALL.iter().enumerate() {
                 if !want("write") {
                     break;
@@ -1360,7 +1317,6 @@ fn main() {
                     out.dec("guarded", op, var, p, &mut r[j + 1]);
                 }
             }
-            // 2. the same statements with every trigger dropped (same tables, indexes, FKs): the price of the guards
             if !full && want("notrigger") {
                 for (i, (k, op, var)) in ALL.iter().enumerate() {
                     let mut r = measure_write(&env, &world, *k, i as u64, &plan, true, size);
@@ -1370,7 +1326,6 @@ fn main() {
                     }
                 }
             }
-            // 3. empty transaction, and the event row alone (both ways of taking last + 1)
             for no_trig in [false, true] {
                 if (full && no_trig) || !want("decomp") {
                     continue;
@@ -1412,15 +1367,12 @@ fn main() {
                     }
                 }
             }
-            // 4. rejected writes (guard fires, ROLLBACK)
             if want("reject") {
                 measure_rejects(&env, &world, if full { 20_000 } else { samples }, &mut out);
             }
-            // 5. reads
             if want("read") {
                 measure_reads(&env, &mut out);
             }
-            // 6. batched ceiling: 100 ops per transaction. NOT what the API contract allows; informational only.
             for (i, (k, op, var)) in ALL.iter().enumerate() {
                 if !want("batch") {
                     break;
@@ -1437,7 +1389,6 @@ fn main() {
                 );
                 out.lat("batch100-informational", op, var, &mut v, None);
             }
-            // 7. open
             if want("open") && (size == sizes[0] || cfg != Cfg::Mem) {
                 measure_open(cfg, &dir, &base_file, &mut out);
             }

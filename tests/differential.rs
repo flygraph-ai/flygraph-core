@@ -1,19 +1,3 @@
-//! Differential state-machine test: `GraphStore` on real in-memory SQLite against `tests/oracle/mod.rs`.
-//!
-//! Every generated write is applied to both. The result (event id, or error variant and message)
-//! must be equal, and after every step all five reads must equal the oracle's views, row for row
-//! and in order. On top of the oracle comparison the invariants that can be seen through the public
-//! API are asserted directly, so they do not rest on the oracle alone.
-//!
-//! The oracle takes every claim id as an input, while the store generates one when the caller
-//! passes `None`. A step that omits the id gives the oracle a stand-in and gives the store `None`;
-//! the id the store generated is then read back and paired with the stand-in, and the pairing
-//! translates ids in both directions for the rest of the case.
-
-// tests/oracle/mod.rs is read-only and three of its own tests exceed the cognitive-complexity
-// threshold. It sits in a subdirectory so Cargo does not build it as a test target of its own, and
-// the lint is allowed on the `mod` line instead of inside the file. Its sharp-case suite still runs
-// as `oracle::tests`.
 #[allow(clippy::cognitive_complexity)]
 mod oracle;
 
@@ -29,14 +13,10 @@ const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const EDGES: [&str; 3] = ["e1", "e2", "e3"];
 const HOLDERS: [&str; 3] = ["alice", "bob", "carol"];
 const VOCAB_KINDS: [&str; 7] = ["task", "note", "tag", "node", "link", "lease", "retired"];
-/// Repeats are weights: most rows use a seed kind, some retire, some use a runtime kind.
 const ROW_KINDS: [&str; 10] = [
     "node", "node", "node", "link", "link", "retired", "lease", "task", "note", "tag",
 ];
 
-/// One generated write. `dt` is added to the model's latest `recorded_at` to get `now`, so it also
-/// covers a wall clock that runs backward. Inside `op`, the two expiry fields are offsets from `now`.
-/// `omit` leaves the new claim id of an acquire or a transfer to the store; other writes ignore it.
 #[derive(Clone, Debug)]
 struct Step {
     dt: i64,
@@ -44,7 +24,6 @@ struct Step {
     omit: bool,
 }
 
-/// What the oracle did with the latest step: the resolved inputs and the expected result.
 #[derive(Clone, Debug)]
 struct Applied {
     now: i64,
@@ -59,8 +38,6 @@ struct Model {
     last: Option<Applied>,
 }
 
-/// The id the oracle uses where the store generates one. It is keyed by the event count, so it is
-/// fresh in the oracle, and it lies outside the range `claim_id` draws from.
 fn stand_in(graph: &GraphState) -> String {
     Uuid::from_u128(1 << 64 | graph.events.len() as u128).to_string()
 }
@@ -90,12 +67,10 @@ fn text(pool: &'static [&'static str]) -> impl Strategy<Value = String> {
     select(pool).prop_map(String::from)
 }
 
-/// Ids already used and a couple of fresh ones, so reuse, retirement and transfer all get hit.
 fn claim_id(graph: &GraphState) -> impl Strategy<Value = String> + use<> {
     (1..graph.claims.len() as u128 + 3).prop_map(|n| Uuid::from_u128(n).to_string())
 }
 
-/// Mostly an id that some claim row already carries, so retirement and transfer usually find one.
 fn held_claim_id(graph: &GraphState) -> BoxedStrategy<String> {
     if graph.claims.is_empty() {
         return claim_id(graph).boxed();
@@ -115,8 +90,6 @@ fn any_edge() -> impl Strategy<Value = WriteOp> {
     )
 }
 
-/// Retire an edge by echoing a recorded row. Random endpoints almost never match, so without this
-/// a successful edge retirement would be rare.
 fn edge_retirement(graph: &GraphState) -> BoxedStrategy<WriteOp> {
     if graph.edges.is_empty() {
         return any_edge().boxed();
@@ -206,13 +179,11 @@ impl ReferenceStateMachine for Model {
     }
 }
 
-/// The store and, for every id it generated, the oracle's stand-in paired with the real id.
 struct Sut {
     store: GraphStore,
     generated: Vec<(String, Uuid)>,
 }
 
-/// The store's id for an oracle id.
 fn uuid(generated: &[(String, Uuid)], claim_id: &str) -> Uuid {
     match generated.iter().find(|(stand_in, _)| stand_in == claim_id) {
         Some((_, real)) => *real,
@@ -220,7 +191,6 @@ fn uuid(generated: &[(String, Uuid)], claim_id: &str) -> Uuid {
     }
 }
 
-/// The oracle's id for a store id.
 fn oracle_id(generated: &[(String, Uuid)], claim_id: Uuid) -> String {
     match generated.iter().find(|(_, real)| *real == claim_id) {
         Some((stand_in, _)) => stand_in.clone(),
@@ -228,7 +198,6 @@ fn oracle_id(generated: &[(String, Uuid)], claim_id: Uuid) -> String {
     }
 }
 
-/// The stand-in the oracle used, if this step left its new claim id to the store.
 fn omitted_id(applied: &Applied) -> Option<&str> {
     match &applied.op {
         WriteOp::AcquireClaim { claim_id, .. }
@@ -240,8 +209,6 @@ fn omitted_id(applied: &Applied) -> Option<&str> {
     }
 }
 
-/// Pairs the id the store generated at `event_id` with the oracle's stand-in. A lease is active
-/// straight after it is written, so the read finds it.
 fn learn(sut: &mut Sut, event_id: i64, stand_in: &str) {
     let claims = sut.store.active_claims().expect("active_claims");
     let lease = claims
@@ -341,9 +308,6 @@ fn clock_and_version(store: &GraphStore) -> (i64, i64) {
     (clock, store.vocabulary().expect("vocabulary").version)
 }
 
-/// Invariants #1-#3 around one write: a failed write changes neither clock nor version; a
-/// successful one clamps the clock to `max(before, now)` and bumps the version by exactly one for
-/// a vocabulary operation and by nothing otherwise.
 fn check_step(before: (i64, i64), after: (i64, i64), applied: &Applied) {
     if applied.expected.is_err() {
         assert_eq!(after, before, "failed write left a trace: {applied:?}");
@@ -357,7 +321,6 @@ fn check_step(before: (i64, i64), after: (i64, i64), applied: &Applied) {
     assert_eq!(after.1, before.1 + i64::from(bump), "version: {applied:?}");
 }
 
-/// The store's reads equal the oracle's views: same rows, same order.
 fn check_reads(sut: &Sut, graph: &GraphState) -> (Vec<NodeRow>, Vec<EdgeRow>, Vec<ClaimRow>) {
     let store = &sut.store;
     let clock = store.last_recorded_at().expect("event_clock");
@@ -380,7 +343,6 @@ fn check_reads(sut: &Sut, graph: &GraphState) -> (Vec<NodeRow>, Vec<EdgeRow>, Ve
     (nodes, edges, claims)
 }
 
-/// Invariant #8, plus the shape of `active_nodes`: one row per `(node_id, kind)`, no tombstones.
 fn check_graph(nodes: &[NodeRow], edges: &[EdgeRow]) {
     assert!(nodes.iter().all(|n| n.kind != "retired"));
     assert!(distinct(
@@ -397,8 +359,6 @@ fn check_graph(nodes: &[NodeRow], edges: &[EdgeRow]) {
     }
 }
 
-/// Invariants #5 and #6: at the event clock every active claim is an unexpired lease, no node holds
-/// two, and no claim id appears twice.
 fn check_claims(claims: &[ClaimRow], clock: i64) {
     assert!(
         claims

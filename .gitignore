@@ -1,11 +1,6 @@
-# Cargo build output
 /target/
 **/*.rs.bk
 
-# NOTE: Cargo.lock is intentionally tracked (`cargo check --locked`).
-# NOTE: proptest-regressions/ is intentionally tracked (failing-case seeds).
-
-# SQLite databases and WAL sidecars (tests and local experiments)
 *.db
 *.db-journal
 *.db-wal
@@ -16,12 +11,10 @@
 *.sqlite-wal
 *.sqlite-shm
 
-# Lean 4 build output (tests/flygraph-core.lean)
 .lake/
 *.olean
 *.ilean
 
-# Coverage and profiling
 *.profraw
 *.profdata
 lcov.info
@@ -29,16 +22,13 @@ tarpaulin-report.html
 perf.data*
 flamegraph.svg
 
-# Local environment and secrets
 .env
 .env.*
 !.env.example
 
-# Agent-local settings
 .claude/settings.local.json
 .claude/worktrees/
 
-# Editors and OS
 .idea/
 .vscode/
 *.swp
@@ -46,8 +36,6 @@ flamegraph.svg
 *~
 .DS_Store
 
-# Differential fuzzer build output (fuzzer is its own package)
 /fuzzer/target/
 
-# Latency benchmark build output and data files (benches is its own package)
 /benches/target/

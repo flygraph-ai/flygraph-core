@@ -1,5 +1,3 @@
-# Latency baseline for src/schema.sql. Standalone on purpose: not a workspace member, so the library's
-# dependency set is untouched. Run with ./run.sh (see bench.rs header for options).
 [package]
 name = "fgbench"
 version = "0.1.0"

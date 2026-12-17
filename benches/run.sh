@@ -1,8 +1,4 @@
 #!/bin/bash
-# Reference baseline: N independent runs pinned to one core, then the cross-run summary.
-#   ./run.sh [RUNS=3] [CORE=<last cpu>]
-# Env: FGBENCH_SCHEMA (default ../src/schema.sql), FGBENCH_OUT (results), FGBENCH_DATA (target/bench-data;
-# must be on the disk you want the wal_* configurations measured on), FGBENCH_ARGS (extra args for every run).
 set -euo pipefail
 cd "$(dirname "$0")"
 RUNS=${1:-3}

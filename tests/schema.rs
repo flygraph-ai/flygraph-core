@@ -1,9 +1,3 @@
-//! Schema enforcement and re-open tests, on a real database file.
-//!
-//! `GraphStore` builds a small history on disk. A second, raw connection to the same file then
-//! tries what the store never does (UPDATE, DELETE, hand-written inserts) and must be stopped by
-//! the schema itself with SQLite's constraint ABORT.
-
 use std::path::{Path, PathBuf};
 
 use flygraph_core::{GraphStore, StoreError};
@@ -19,7 +13,6 @@ const TABLES: [&str; 6] = [
     "claims",
 ];
 
-/// A private directory under the system temp dir, removed on drop.
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -40,7 +33,6 @@ impl Drop for TempDir {
     }
 }
 
-/// Seven events after the seed, leaving at least one row in every table and a live lease on `a`.
 fn populate(path: &Path) {
     let mut store = GraphStore::open(path).expect("open");
     store.set_now(Some(100));
@@ -63,7 +55,6 @@ fn scalar(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |row| row.get(0)).expect(sql)
 }
 
-/// Every row of every table as text, to compare a database with itself over time.
 fn dump(conn: &Connection) -> Vec<String> {
     let mut out = Vec::new();
     for table in TABLES {
@@ -81,7 +72,6 @@ fn dump(conn: &Connection) -> Vec<String> {
     out
 }
 
-/// Runs `sql`, which must fail with a constraint ABORT, and returns the guard's message.
 fn aborted(conn: &Connection, sql: &str) -> String {
     match conn.execute_batch(sql) {
         Err(rusqlite::Error::SqliteFailure(code, Some(message))) => {
@@ -92,7 +82,6 @@ fn aborted(conn: &Connection, sql: &str) -> String {
     }
 }
 
-/// Appends a bare event at the current clock inside an open transaction and returns its id.
 fn next_event(conn: &Connection) -> i64 {
     conn.query_row(
         "INSERT INTO events (event_id, recorded_at) \
@@ -194,7 +183,6 @@ fn rows_cannot_use_a_kind_outside_the_vocabulary() {
     );
 }
 
-/// Vocabulary version, event clock, and the number of active nodes, edges and claims.
 fn snapshot(store: &GraphStore) -> (i64, i64, usize, usize, usize) {
     let vocabulary = store.vocabulary().expect("vocabulary");
     assert_eq!(

@@ -1,4 +1,3 @@
-// Differential harness: schema.sql (raw SQL, naive driver) vs tests/oracle/mod.rs.
 #[path = "../tests/oracle/mod.rs"]
 mod oracle;
 
@@ -9,7 +8,6 @@ use std::sync::{Arc, Mutex};
 
 const SCHEMA: &str = include_str!("../src/schema.sql");
 
-/// Where the on-disk modes put their databases: $FUZZ_DB_DIR, else a folder in the system temp dir.
 fn db_dir() -> String {
     std::env::var("FUZZ_DB_DIR").unwrap_or_else(|_| {
         std::env::temp_dir()
@@ -19,7 +17,6 @@ fn db_dir() -> String {
     })
 }
 
-// ---------------------------------------------------------------- rng
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -43,13 +40,12 @@ impl Rng {
     }
 }
 
-// ---------------------------------------------------------------- DB state snapshot
 #[derive(Debug, PartialEq, Eq, Clone, Default)]
 struct Full {
     events: Vec<(i64, i64)>,
-    vocab: Vec<(i64, String, bool, i64)>, // event_id, kind, is_retire, version
+    vocab: Vec<(i64, String, bool, i64)>,
     version: i64,
-    active_vocab: Vec<(String, i64, i64)>, // kind, event_id, version
+    active_vocab: Vec<(String, i64, i64)>,
     nodes: Vec<(i64, String, String, Option<String>)>,
     edges: Vec<(i64, String, String, String, String)>,
     claims: Vec<(i64, String, String, String, String, i64)>,
@@ -82,7 +78,6 @@ fn db_full(c: &Connection) -> Full {
             |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? == 1, r.get(3)?)),
         ),
         version: q(c, "SELECT version FROM vocabulary_version", |r| r.get(0))[0],
-        // views read with NO order by: the view's own order is under test
         active_vocab: q(
             c,
             "SELECT kind, event_id, version FROM active_vocabulary",
@@ -262,7 +257,6 @@ fn diff_full(a: &Full, b: &Full) -> String {
     out
 }
 
-// ---------------------------------------------------------------- naive driver
 fn payload(c: &Connection, eid: i64, op: &WriteOp) -> rusqlite::Result<()> {
     match op {
         WriteOp::AddKind { kind } => {
@@ -332,7 +326,6 @@ fn tombstone(c: &Connection, eid: i64, cid: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Returns Ok(event_id) or Err(raw sqlite message).
 fn apply_sql(c: &Connection, now: i64, op: &WriteOp) -> Result<i64, String> {
     c.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| format!("BEGIN failed: {e}"))?;
@@ -366,7 +359,6 @@ fn apply_sql(c: &Connection, now: i64, op: &WriteOp) -> Result<i64, String> {
 }
 
 fn map_err(raw: &str) -> Option<StoreError> {
-    // raw is "[extcode] message"
     let m = raw.split_once("] ")?.1;
     if m.starts_with("INVARIANT:") {
         Some(StoreError::InvariantViolation(m.to_string()))
@@ -379,7 +371,6 @@ fn map_err(raw: &str) -> Option<StoreError> {
     }
 }
 
-// ---------------------------------------------------------------- harness core
 #[derive(Default)]
 struct Stats {
     steps: u64,
@@ -445,7 +436,6 @@ fn open_db(schema: &str, disk: Option<&str>) -> Connection {
     c
 }
 
-/// One step on both sides; returns Some(description) on divergence.
 fn step_both(
     c: &Connection,
     s: &mut GraphState,
@@ -526,7 +516,6 @@ fn table_counts(c: &Connection) -> [i64; 7] {
     .expect("counts")
 }
 
-// ---------------------------------------------------------------- generator
 struct Pools {
     nodes: Vec<String>,
     edges: Vec<String>,
@@ -605,7 +594,6 @@ fn gen_op(
     fresh: &mut u64,
     bias: bool,
 ) -> WriteOp {
-    // valid-biased profile: mostly draw kinds from the active vocabulary and nodes from recorded nodes
     let biased;
     let p = if bias && rng.chance(85) {
         let av = s.active_vocabulary();
@@ -640,7 +628,6 @@ fn gen_op(
     };
     let cid = |rng: &mut Rng, fresh: &mut u64, want_existing: bool| -> String {
         if want_existing && !s.claims.is_empty() && rng.chance(75) {
-            // bias to recent claims (index 0 = newest)
             let n = s.claims.len() as u64;
             let i = if rng.chance(60) {
                 rng.below(n.min(4))
@@ -681,7 +668,6 @@ fn gen_op(
             } else {
                 rng.pick(&p.kinds).clone()
             };
-            // for retirement, often echo the stored endpoints
             let (src, dst) = match s.edge_endpoints(&edge_id) {
                 Some(ep) if rng.chance(55) => ep,
                 _ => (rng.pick(&p.nodes).clone(), rng.pick(&p.nodes).clone()),
@@ -798,7 +784,6 @@ fn run_seed(
                 break;
             }
             if rerun_schema && i == len / 2 {
-                // re-running the script mid-history must change nothing
                 c.execute_batch(&format!("BEGIN IMMEDIATE;\n{schema}\nCOMMIT;"))
                     .expect("schema rerun");
                 let d = diff_full(&db_full(&c), &oracle_full(&s));
@@ -880,7 +865,6 @@ fn report(label: &str, st: &Stats, verbose: bool) {
     }
 }
 
-// ---------------------------------------------------------------- mutations (harness self-check)
 fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         (
@@ -946,7 +930,6 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
     ]
 }
 
-// ---------------------------------------------------------------- hand-written cases
 fn hand(schema: &str) -> Stats {
     use WriteOp::*;
     let n = |id: &str, k: &str, v: Option<&str>| RecordNode {
@@ -978,14 +961,12 @@ fn hand(schema: &str) -> Stats {
     let ak = |k: &str| AddKind { kind: k.into() };
     let rk = |k: &str| RetireKind { kind: k.into() };
     const M: i64 = i64::MAX;
-    // (relative now, op). Relative values are offsets from t0; R(x) marks absolute.
     #[derive(Clone)]
     enum T {
         Rel(i64),
         Abs(i64),
     }
     use T::*;
-    // expiry offsets are relative to t0 too: encode as closure over t0
     type Case = (&'static str, Vec<(T, Box<dyn Fn(i64) -> WriteOp>)>);
     macro_rules! c {
         ($t:expr, $op:expr) => {
@@ -1114,9 +1095,9 @@ fn hand(schema: &str) -> Stats {
                 ct!(Rel(0), |t| acq("a", "bo", t + 5, "c2")),
                 ct!(Rel(0), |t| acq("a", "bo", t + 5, "c1")),
                 ct!(Rel(0), |t| acq("a", "bo", t, "c1")),
-                ct!(Rel(1), |t| acq("a", "bo", t + 5, "c2")), // c1 expired exactly now
+                ct!(Rel(1), |t| acq("a", "bo", t + 5, "c2")),
                 ct!(Rel(1), |t| acq("a", "bo", t + 5, "c3")),
-                ct!(Rel(1), |t| tr("c1", "x", t + 9, "c4")), // c1 expired
+                ct!(Rel(1), |t| tr("c1", "x", t + 9, "c4")),
                 c!(Rel(1), ret("c1")),
                 c!(Rel(1), ret("c1")),
                 ct!(Rel(1), |t| tr("c1", "x", t + 9, "c4")),
@@ -1293,7 +1274,6 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1usize);
     let geti = |i: usize, d: u64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
-    // SEED_T0: harness-only substitution of the seed timestamp, to reach clocks far from the wall clock
     let schema_owned = match std::env::var("SEED_T0") {
         Ok(v) => {
             assert!(
@@ -1317,7 +1297,6 @@ fn main() {
             report("hand-written cases (memory + on-disk WAL)", &st, true);
         }
         Some("fuzz") => {
-            // fuzz seed0 nseeds seqs max_len mode(plain|weird|disk|diskweird)
             let mode = args.get(6).map(|s| s.as_str()).unwrap_or("plain");
             let st = run_parallel(
                 geti(2, 1),
