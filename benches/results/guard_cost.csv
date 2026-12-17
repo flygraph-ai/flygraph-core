@@ -1,385 +1,385 @@
 config,prior_events,op,variant,part,guarded_p50_ns,no_triggers_p50_ns,guard_cost_ns,guard_share_pct
-memory,1000,add_kind,,total,3744,2288,1456,38.9
+memory,1000,add_kind,,total,2912,2288,624,21.4
 memory,1000,add_kind,,begin,144,144,0,0.0
-memory,1000,add_kind,,event,1040,672,368,35.4
-memory,1000,add_kind,,payload,2048,1008,1040,50.8
+memory,1000,add_kind,,event,992,672,320,32.3
+memory,1000,add_kind,,payload,1264,992,272,21.5
 memory,1000,add_kind,,commit,352,320,32,9.1
-memory,1000,retire_kind,,total,3920,2416,1504,38.4
+memory,1000,retire_kind,,total,3152,2416,736,23.4
 memory,1000,retire_kind,,begin,144,144,0,0.0
-memory,1000,retire_kind,,event,1024,656,368,35.9
-memory,1000,retire_kind,,payload,2224,1136,1088,48.9
-memory,1000,retire_kind,,commit,368,320,48,13.0
-memory,1000,record_node,new node,total,3648,2352,1296,35.5
-memory,1000,record_node,new node,begin,144,144,0,0.0
-memory,1000,record_node,new node,event,1024,672,352,34.4
-memory,1000,record_node,new node,payload,1968,1056,912,46.3
+memory,1000,retire_kind,,event,1008,672,336,33.3
+memory,1000,retire_kind,,payload,1488,1136,352,23.7
+memory,1000,retire_kind,,commit,352,320,32,9.1
+memory,1000,record_node,new node,total,3184,2368,816,25.6
+memory,1000,record_node,new node,begin,160,160,0,0.0
+memory,1000,record_node,new node,event,1008,688,320,31.7
+memory,1000,record_node,new node,payload,1520,1056,464,30.5
 memory,1000,record_node,new node,commit,352,320,32,9.1
-memory,1000,record_node,re-record,total,3696,2384,1312,35.5
-memory,1000,record_node,re-record,begin,144,144,0,0.0
-memory,1000,record_node,re-record,event,1024,672,352,34.4
-memory,1000,record_node,re-record,payload,2016,1088,928,46.0
+memory,1000,record_node,re-record,total,3216,2400,816,25.4
+memory,1000,record_node,re-record,begin,160,160,0,0.0
+memory,1000,record_node,re-record,event,1008,673,335,33.2
+memory,1000,record_node,re-record,payload,1568,1088,480,30.6
 memory,1000,record_node,re-record,commit,352,320,32,9.1
-memory,1000,record_node,retire,total,3696,2384,1312,35.5
-memory,1000,record_node,retire,begin,144,144,0,0.0
-memory,1000,record_node,retire,event,1024,656,368,35.9
-memory,1000,record_node,retire,payload,2032,1104,928,45.7
+memory,1000,record_node,retire,total,3200,2400,800,25.0
+memory,1000,record_node,retire,begin,144,160,-16,-11.1
+memory,1000,record_node,retire,event,992,672,320,32.3
+memory,1000,record_node,retire,payload,1568,1088,480,30.6
 memory,1000,record_node,retire,commit,352,320,32,9.1
-memory,1000,record_edge,new edge,total,4480,2384,2096,46.8
-memory,1000,record_edge,new edge,begin,144,144,0,0.0
-memory,1000,record_edge,new edge,event,1040,688,352,33.8
-memory,1000,record_edge,new edge,payload,2768,1088,1680,60.7
+memory,1000,record_edge,new edge,total,3968,2400,1568,39.5
+memory,1000,record_edge,new edge,begin,160,160,0,0.0
+memory,1000,record_edge,new edge,event,1024,688,336,32.8
+memory,1000,record_edge,new edge,payload,2288,1088,1200,52.4
 memory,1000,record_edge,new edge,commit,352,320,32,9.1
-memory,1000,record_edge,re-record,total,4624,2416,2208,47.8
-memory,1000,record_edge,re-record,begin,160,144,16,10.0
+memory,1000,record_edge,re-record,total,4129,2432,1697,41.1
+memory,1000,record_edge,re-record,begin,160,160,0,0.0
 memory,1000,record_edge,re-record,event,1040,688,352,33.8
-memory,1000,record_edge,re-record,payload,2928,1120,1808,61.7
+memory,1000,record_edge,re-record,payload,2448,1120,1328,54.2
 memory,1000,record_edge,re-record,commit,352,320,32,9.1
-memory,1000,record_edge,retire,total,5136,2432,2704,52.6
-memory,1000,record_edge,retire,begin,144,144,0,0.0
-memory,1000,record_edge,retire,event,1024,672,352,34.4
-memory,1000,record_edge,retire,payload,3456,1136,2320,67.1
+memory,1000,record_edge,retire,total,4608,2432,2176,47.2
+memory,1000,record_edge,retire,begin,160,160,0,0.0
+memory,1000,record_edge,retire,event,1008,672,336,33.3
+memory,1000,record_edge,retire,payload,2960,1136,1824,61.6
 memory,1000,record_edge,retire,commit,352,320,32,9.1
-memory,1000,acquire_claim,,total,6128,2992,3136,51.2
-memory,1000,acquire_claim,,begin,160,144,16,10.0
-memory,1000,acquire_claim,,event,1040,688,352,33.8
-memory,1000,acquire_claim,,payload,4352,1616,2736,62.9
-memory,1000,acquire_claim,,commit,432,384,48,11.1
-memory,1000,retire_claim,,total,5760,3760,2000,34.7
-memory,1000,retire_claim,,begin,160,144,16,10.0
-memory,1000,retire_claim,,event,1056,688,368,34.8
-memory,1000,retire_claim,,payload,3968,2384,1584,39.9
-memory,1000,retire_claim,,commit,432,400,32,7.4
-memory,1000,transfer_claim,,total,13728,6464,7264,52.9
+memory,1000,acquire_claim,,total,5360,2992,2368,44.2
+memory,1000,acquire_claim,,begin,160,160,0,0.0
+memory,1000,acquire_claim,,event,1024,688,336,32.8
+memory,1000,acquire_claim,,payload,3616,1616,2000,55.3
+memory,1000,acquire_claim,,commit,432,400,32,7.4
+memory,1000,retire_claim,,total,4849,3744,1105,22.8
+memory,1000,retire_claim,,begin,160,160,0,0.0
+memory,1000,retire_claim,,event,1040,688,352,33.8
+memory,1000,retire_claim,,payload,3089,2368,721,23.3
+memory,1000,retire_claim,,commit,432,385,47,10.9
+memory,1000,transfer_claim,,total,11809,6640,5169,43.8
 memory,1000,transfer_claim,,begin,160,160,0,0.0
-memory,1000,transfer_claim,,event,1088,720,368,33.8
-memory,1000,transfer_claim,,payload,11536,4816,6720,58.3
-memory,1000,transfer_claim,,commit,768,608,160,20.8
+memory,1000,transfer_claim,,event,1072,720,352,32.8
+memory,1000,transfer_claim,,payload,9632,4928,4704,48.8
+memory,1000,transfer_claim,,commit,768,640,128,16.7
 memory,1000,empty_txn,BEGIN IMMEDIATE; COMMIT,total,256,256,0,0.0
-memory,1000,event_only,SELECT last; INSERT VALUES,total,1504,1152,352,23.4
+memory,1000,event_only,SELECT last; INSERT VALUES,total,1504,1184,320,21.3
 memory,1000,event_only,SELECT last; INSERT VALUES,begin,144,144,0,0.0
-memory,1000,event_only,SELECT last; INSERT VALUES,event,960,640,320,33.3
+memory,1000,event_only,SELECT last; INSERT VALUES,event,976,656,320,32.8
 memory,1000,event_only,SELECT last; INSERT VALUES,commit,224,208,16,7.1
-memory,1000,event_only,INSERT..SELECT RETURNING,total,2576,2304,272,10.6
-memory,1000,event_only,INSERT..SELECT RETURNING,begin,144,144,0,0.0
-memory,1000,event_only,INSERT..SELECT RETURNING,event,2032,1760,272,13.4
-memory,1000,event_only,INSERT..SELECT RETURNING,commit,240,224,16,6.7
-wal_normal,1000,add_kind,,total,11376,9504,1872,16.5
-wal_normal,1000,add_kind,,begin,1248,1248,0,0.0
-wal_normal,1000,add_kind,,event,1056,512,544,51.5
-wal_normal,1000,add_kind,,payload,1888,704,1184,62.7
-wal_normal,1000,add_kind,,commit,7024,6896,128,1.8
-wal_normal,1000,retire_kind,,total,9937,7760,2177,21.9
-wal_normal,1000,retire_kind,,begin,1232,1232,0,0.0
+memory,1000,event_only,INSERT..SELECT RETURNING,total,2576,2320,256,9.9
+memory,1000,event_only,INSERT..SELECT RETURNING,begin,160,160,0,0.0
+memory,1000,event_only,INSERT..SELECT RETURNING,event,2032,1776,256,12.6
+memory,1000,event_only,INSERT..SELECT RETURNING,commit,224,224,0,0.0
+wal_normal,1000,add_kind,,total,10624,9600,1024,9.6
+wal_normal,1000,add_kind,,begin,1248,1232,16,1.3
+wal_normal,1000,add_kind,,event,1024,512,512,50.0
+wal_normal,1000,add_kind,,payload,1104,689,415,37.6
+wal_normal,1000,add_kind,,commit,7056,7008,48,0.7
+wal_normal,1000,retire_kind,,total,9392,7856,1536,16.4
+wal_normal,1000,retire_kind,,begin,1232,1216,16,1.3
 wal_normal,1000,retire_kind,,event,1040,512,528,50.8
-wal_normal,1000,retire_kind,,payload,2112,832,1280,60.6
-wal_normal,1000,retire_kind,,commit,5312,5056,256,4.8
-wal_normal,1000,record_node,new node,total,11216,9408,1808,16.1
-wal_normal,1000,record_node,new node,begin,1248,1232,16,1.3
-wal_normal,1000,record_node,new node,event,1088,512,576,52.9
-wal_normal,1000,record_node,new node,payload,1760,672,1088,61.8
-wal_normal,1000,record_node,new node,commit,6960,6816,144,2.1
-wal_normal,1000,record_node,re-record,total,11264,9456,1808,16.1
+wal_normal,1000,retire_kind,,payload,1360,816,544,40.0
+wal_normal,1000,retire_kind,,commit,5471,5104,367,6.7
+wal_normal,1000,record_node,new node,total,10864,9632,1232,11.3
+wal_normal,1000,record_node,new node,begin,1264,1232,32,2.5
+wal_normal,1000,record_node,new node,event,1072,528,544,50.7
+wal_normal,1000,record_node,new node,payload,1296,672,624,48.1
+wal_normal,1000,record_node,new node,commit,7056,7008,48,0.7
+wal_normal,1000,record_node,re-record,total,10913,9617,1296,11.9
 wal_normal,1000,record_node,re-record,begin,1248,1232,16,1.3
-wal_normal,1000,record_node,re-record,event,1088,512,576,52.9
-wal_normal,1000,record_node,re-record,payload,1824,704,1120,61.4
-wal_normal,1000,record_node,re-record,commit,6944,6832,112,1.6
-wal_normal,1000,record_node,retire,total,9520,7744,1776,18.7
-wal_normal,1000,record_node,retire,begin,1232,1216,16,1.3
-wal_normal,1000,record_node,retire,event,1072,512,560,52.2
-wal_normal,1000,record_node,retire,payload,1824,704,1120,61.4
-wal_normal,1000,record_node,retire,commit,5200,5120,80,1.5
-wal_normal,1000,record_edge,new edge,total,12097,9488,2609,21.6
-wal_normal,1000,record_edge,new edge,begin,1248,1248,0,0.0
+wal_normal,1000,record_node,re-record,event,1072,528,544,50.7
+wal_normal,1000,record_node,re-record,payload,1360,704,656,48.2
+wal_normal,1000,record_node,re-record,commit,7056,7008,48,0.7
+wal_normal,1000,record_node,retire,total,9168,7728,1440,15.7
+wal_normal,1000,record_node,retire,begin,1216,1216,0,0.0
+wal_normal,1000,record_node,retire,event,1056,512,544,51.5
+wal_normal,1000,record_node,retire,payload,1345,704,641,47.7
+wal_normal,1000,record_node,retire,commit,5312,5105,207,3.9
+wal_normal,1000,record_edge,new edge,total,11744,9616,2128,18.1
+wal_normal,1000,record_edge,new edge,begin,1264,1232,32,2.5
 wal_normal,1000,record_edge,new edge,event,1104,528,576,52.2
-wal_normal,1000,record_edge,new edge,payload,2608,688,1920,73.6
-wal_normal,1000,record_edge,new edge,commit,6992,6880,112,1.6
-wal_normal,1000,record_edge,re-record,total,12256,9504,2752,22.5
-wal_normal,1000,record_edge,re-record,begin,1249,1232,17,1.4
-wal_normal,1000,record_edge,re-record,event,1104,528,576,52.2
-wal_normal,1000,record_edge,re-record,payload,2752,720,2032,73.8
-wal_normal,1000,record_edge,re-record,commit,6992,6880,112,1.6
-wal_normal,1000,record_edge,retire,total,11072,7616,3456,31.2
+wal_normal,1000,record_edge,new edge,payload,2096,688,1408,67.2
+wal_normal,1000,record_edge,new edge,commit,7120,7008,112,1.6
+wal_normal,1000,record_edge,re-record,total,11873,9648,2225,18.7
+wal_normal,1000,record_edge,re-record,begin,1264,1232,32,2.5
+wal_normal,1000,record_edge,re-record,event,1088,528,560,51.5
+wal_normal,1000,record_edge,re-record,payload,2256,720,1536,68.1
+wal_normal,1000,record_edge,re-record,commit,7088,6992,96,1.4
+wal_normal,1000,record_edge,retire,total,10560,7664,2896,27.4
 wal_normal,1000,record_edge,retire,begin,1232,1216,16,1.3
-wal_normal,1000,record_edge,retire,event,1088,512,576,52.9
-wal_normal,1000,record_edge,retire,payload,3344,736,2608,78.0
-wal_normal,1000,record_edge,retire,commit,5216,5024,192,3.7
-wal_normal,1000,acquire_claim,,total,16224,12016,4208,25.9
-wal_normal,1000,acquire_claim,,begin,1248,1232,16,1.3
-wal_normal,1000,acquire_claim,,event,1104,512,592,53.6
-wal_normal,1000,acquire_claim,,payload,4144,1072,3072,74.1
-wal_normal,1000,acquire_claim,,commit,9200,9056,144,1.6
-wal_normal,1000,retire_claim,,total,15056,12481,2575,17.1
+wal_normal,1000,record_edge,retire,event,1072,512,560,52.2
+wal_normal,1000,record_edge,retire,payload,2800,720,2080,74.3
+wal_normal,1000,record_edge,retire,commit,5264,5024,240,4.6
+wal_normal,1000,acquire_claim,,total,15649,12257,3392,21.7
+wal_normal,1000,acquire_claim,,begin,1248,1216,32,2.6
+wal_normal,1000,acquire_claim,,event,1088,528,560,51.5
+wal_normal,1000,acquire_claim,,payload,3408,1072,2336,68.5
+wal_normal,1000,acquire_claim,,commit,9504,9297,207,2.2
+wal_normal,1000,retire_claim,,total,14321,12656,1665,11.6
 wal_normal,1000,retire_claim,,begin,1232,1216,16,1.3
-wal_normal,1000,retire_claim,,event,1104,512,592,53.6
-wal_normal,1000,retire_claim,,payload,3648,1792,1856,50.9
-wal_normal,1000,retire_claim,,commit,8960,8848,112,1.2
-wal_normal,1000,transfer_claim,,total,24880,17264,7616,30.6
+wal_normal,1000,retire_claim,,event,1088,528,560,51.5
+wal_normal,1000,retire_claim,,payload,2768,1808,960,34.7
+wal_normal,1000,retire_claim,,commit,9088,8976,112,1.2
+wal_normal,1000,transfer_claim,,total,22993,17633,5360,23.3
 wal_normal,1000,transfer_claim,,begin,1264,1248,16,1.3
-wal_normal,1000,transfer_claim,,event,1120,528,592,52.9
-wal_normal,1000,transfer_claim,,payload,10464,3744,6720,64.2
-wal_normal,1000,transfer_claim,,commit,11680,11440,240,2.1
+wal_normal,1000,transfer_claim,,event,1120,544,576,51.4
+wal_normal,1000,transfer_claim,,payload,8560,3808,4752,55.5
+wal_normal,1000,transfer_claim,,commit,11792,11776,16,0.1
 wal_normal,1000,empty_txn,BEGIN IMMEDIATE; COMMIT,total,1536,1360,176,11.5
-wal_normal,1000,event_only,SELECT last; INSERT VALUES,total,4576,4080,496,10.8
-wal_normal,1000,event_only,SELECT last; INSERT VALUES,begin,1200,1216,-16,-1.3
-wal_normal,1000,event_only,SELECT last; INSERT VALUES,event,944,496,448,47.5
-wal_normal,1000,event_only,SELECT last; INSERT VALUES,commit,2224,2192,32,1.4
-wal_normal,1000,event_only,INSERT..SELECT RETURNING,total,5760,5456,304,5.3
+wal_normal,1000,event_only,SELECT last; INSERT VALUES,total,4592,4080,512,11.1
+wal_normal,1000,event_only,SELECT last; INSERT VALUES,begin,1216,1216,0,0.0
+wal_normal,1000,event_only,SELECT last; INSERT VALUES,event,944,512,432,45.8
+wal_normal,1000,event_only,SELECT last; INSERT VALUES,commit,2240,2176,64,2.9
+wal_normal,1000,event_only,INSERT..SELECT RETURNING,total,5761,5488,273,4.7
 wal_normal,1000,event_only,INSERT..SELECT RETURNING,begin,1216,1216,0,0.0
 wal_normal,1000,event_only,INSERT..SELECT RETURNING,event,2032,1760,272,13.4
-wal_normal,1000,event_only,INSERT..SELECT RETURNING,commit,2288,2288,0,0.0
-memory,100000,add_kind,,total,4224,2464,1760,41.7
+wal_normal,1000,event_only,INSERT..SELECT RETURNING,commit,2272,2320,-48,-2.1
+memory,100000,add_kind,,total,3135,2448,687,21.9
 memory,100000,add_kind,,begin,160,160,0,0.0
-memory,100000,add_kind,,event,1088,688,400,36.8
-memory,100000,add_kind,,payload,2480,1120,1360,54.8
+memory,100000,add_kind,,event,1024,689,335,32.7
+memory,100000,add_kind,,payload,1456,1120,336,23.1
 memory,100000,add_kind,,commit,336,320,16,4.8
-memory,100000,retire_kind,,total,4464,2624,1840,41.2
-memory,100000,retire_kind,,begin,144,144,0,0.0
-memory,100000,retire_kind,,event,1088,704,384,35.3
-memory,100000,retire_kind,,payload,2736,1312,1424,52.0
-memory,100000,retire_kind,,commit,336,320,16,4.8
-memory,100000,record_node,new node,total,4272,2656,1616,37.8
+memory,100000,retire_kind,,total,3455,2624,831,24.1
+memory,100000,retire_kind,,begin,144,160,-16,-11.1
+memory,100000,retire_kind,,event,1056,704,352,33.3
+memory,100000,retire_kind,,payload,1744,1312,432,24.8
+memory,100000,retire_kind,,commit,336,336,0,0.0
+memory,100000,record_node,new node,total,3632,2656,976,26.9
 memory,100000,record_node,new node,begin,160,160,0,0.0
-memory,100000,record_node,new node,event,1072,704,368,34.3
-memory,100000,record_node,new node,payload,2560,1328,1232,48.1
+memory,100000,record_node,new node,event,1040,704,336,32.3
+memory,100000,record_node,new node,payload,1968,1328,640,32.5
 memory,100000,record_node,new node,commit,336,320,16,4.8
-memory,100000,record_node,re-record,total,4304,2672,1632,37.9
+memory,100000,record_node,re-record,total,3664,2688,976,26.6
 memory,100000,record_node,re-record,begin,160,160,0,0.0
-memory,100000,record_node,re-record,event,1072,704,368,34.3
-memory,100000,record_node,re-record,payload,2592,1360,1232,47.5
+memory,100000,record_node,re-record,event,1056,704,352,33.3
+memory,100000,record_node,re-record,payload,1984,1344,640,32.3
 memory,100000,record_node,re-record,commit,336,320,16,4.8
-memory,100000,record_node,retire,total,4320,2640,1680,38.9
+memory,100000,record_node,retire,total,3664,2672,992,27.1
 memory,100000,record_node,retire,begin,160,160,0,0.0
-memory,100000,record_node,retire,event,1088,704,384,35.3
-memory,100000,record_node,retire,payload,2592,1328,1264,48.8
-memory,100000,record_node,retire,commit,336,320,16,4.8
-memory,100000,record_edge,new edge,total,5552,2688,2864,51.6
-memory,100000,record_edge,new edge,begin,160,144,16,10.0
-memory,100000,record_edge,new edge,event,1088,704,384,35.3
-memory,100000,record_edge,new edge,payload,3824,1360,2464,64.4
+memory,100000,record_node,retire,event,1056,704,352,33.3
+memory,100000,record_node,retire,payload,1968,1328,640,32.5
+memory,100000,record_node,retire,commit,336,336,0,0.0
+memory,100000,record_edge,new edge,total,4912,2704,2208,45.0
+memory,100000,record_edge,new edge,begin,160,160,0,0.0
+memory,100000,record_edge,new edge,event,1072,704,368,34.3
+memory,100000,record_edge,new edge,payload,3200,1360,1840,57.5
 memory,100000,record_edge,new edge,commit,336,320,16,4.8
-memory,100000,record_edge,re-record,total,5840,2704,3136,53.7
+memory,100000,record_edge,re-record,total,5184,2720,2464,47.5
 memory,100000,record_edge,re-record,begin,160,160,0,0.0
-memory,100000,record_edge,re-record,event,1088,704,384,35.3
-memory,100000,record_edge,re-record,payload,4112,1376,2736,66.5
+memory,100000,record_edge,re-record,event,1072,704,368,34.3
+memory,100000,record_edge,re-record,payload,3472,1376,2096,60.4
 memory,100000,record_edge,re-record,commit,336,320,16,4.8
-memory,100000,record_edge,retire,total,6496,2688,3808,58.6
+memory,100000,record_edge,retire,total,5824,2688,3136,53.8
 memory,100000,record_edge,retire,begin,160,160,0,0.0
-memory,100000,record_edge,retire,event,1088,704,384,35.3
-memory,100000,record_edge,retire,payload,4768,1360,3408,71.5
+memory,100000,record_edge,retire,event,1072,704,368,34.3
+memory,100000,record_edge,retire,payload,4112,1376,2736,66.5
 memory,100000,record_edge,retire,commit,336,320,16,4.8
-memory,100000,acquire_claim,,total,8496,3664,4832,56.9
+memory,100000,acquire_claim,,total,7520,3681,3839,51.1
 memory,100000,acquire_claim,,begin,160,160,0,0.0
-memory,100000,acquire_claim,,event,1120,720,400,35.7
-memory,100000,acquire_claim,,payload,6608,2224,4384,66.3
+memory,100000,acquire_claim,,event,1104,720,384,34.8
+memory,100000,acquire_claim,,payload,5664,2224,3440,60.7
 memory,100000,acquire_claim,,commit,416,400,16,3.8
-memory,100000,retire_claim,,total,6960,4512,2448,35.2
+memory,100000,retire_claim,,total,5808,4527,1281,22.1
 memory,100000,retire_claim,,begin,160,160,0,0.0
-memory,100000,retire_claim,,event,1136,736,400,35.2
-memory,100000,retire_claim,,payload,5057,3040,2017,39.9
+memory,100000,retire_claim,,event,1120,736,384,34.3
+memory,100000,retire_claim,,payload,3936,3056,880,22.4
 memory,100000,retire_claim,,commit,416,400,16,3.8
-memory,100000,transfer_claim,,total,17520,8384,9136,52.1
-memory,100000,transfer_claim,,begin,176,160,16,9.1
-memory,100000,transfer_claim,,event,1168,768,400,34.2
-memory,100000,transfer_claim,,payload,14912,6368,8544,57.3
+memory,100000,transfer_claim,,total,15200,8464,6736,44.3
+memory,100000,transfer_claim,,begin,160,160,0,0.0
+memory,100000,transfer_claim,,event,1152,768,384,33.3
+memory,100000,transfer_claim,,payload,12592,6432,6160,48.9
 memory,100000,transfer_claim,,commit,704,672,32,4.5
 memory,100000,empty_txn,BEGIN IMMEDIATE; COMMIT,total,256,256,0,0.0
-memory,100000,event_only,SELECT last; INSERT VALUES,total,1520,1184,336,22.1
+memory,100000,event_only,SELECT last; INSERT VALUES,total,1536,1215,321,20.9
 memory,100000,event_only,SELECT last; INSERT VALUES,begin,144,144,0,0.0
-memory,100000,event_only,SELECT last; INSERT VALUES,event,1008,672,336,33.3
+memory,100000,event_only,SELECT last; INSERT VALUES,event,1008,688,320,31.7
 memory,100000,event_only,SELECT last; INSERT VALUES,commit,224,208,16,7.1
-memory,100000,event_only,INSERT..SELECT RETURNING,total,2608,2384,224,8.6
-memory,100000,event_only,INSERT..SELECT RETURNING,begin,144,160,-16,-11.1
-memory,100000,event_only,INSERT..SELECT RETURNING,event,2064,1808,256,12.4
-memory,100000,event_only,INSERT..SELECT RETURNING,commit,224,224,0,0.0
-wal_normal,100000,add_kind,,total,9872,7760,2112,21.4
-wal_normal,100000,add_kind,,begin,1232,1216,16,1.3
-wal_normal,100000,add_kind,,event,1072,528,544,50.7
-wal_normal,100000,add_kind,,payload,2288,816,1472,64.3
-wal_normal,100000,add_kind,,commit,5104,5040,64,1.3
-wal_normal,100000,retire_kind,,total,10113,7856,2257,22.3
-wal_normal,100000,retire_kind,,begin,1232,1216,16,1.3
-wal_normal,100000,retire_kind,,event,1088,528,560,51.5
-wal_normal,100000,retire_kind,,payload,2576,1008,1568,60.9
-wal_normal,100000,retire_kind,,commit,5024,4944,80,1.6
-wal_normal,100000,record_node,new node,total,10368,8240,2128,20.5
+memory,100000,event_only,INSERT..SELECT RETURNING,total,2624,2416,208,7.9
+memory,100000,event_only,INSERT..SELECT RETURNING,begin,160,160,0,0.0
+memory,100000,event_only,INSERT..SELECT RETURNING,event,2064,1840,224,10.9
+memory,100000,event_only,INSERT..SELECT RETURNING,commit,224,240,-16,-7.1
+wal_normal,100000,add_kind,,total,9536,7727,1809,19.0
+wal_normal,100000,add_kind,,begin,1232,1231,1,0.1
+wal_normal,100000,add_kind,,event,976,528,448,45.9
+wal_normal,100000,add_kind,,payload,1264,800,464,36.7
+wal_normal,100000,add_kind,,commit,5919,5008,911,15.4
+wal_normal,100000,retire_kind,,total,8945,7856,1089,12.2
+wal_normal,100000,retire_kind,,begin,1216,1216,0,0.0
+wal_normal,100000,retire_kind,,event,1008,544,464,46.0
+wal_normal,100000,retire_kind,,payload,1600,1007,593,37.1
+wal_normal,100000,retire_kind,,commit,4944,4912,32,0.6
+wal_normal,100000,record_node,new node,total,9728,9008,720,7.4
 wal_normal,100000,record_node,new node,begin,1248,1232,16,1.3
-wal_normal,100000,record_node,new node,event,1088,528,560,51.5
-wal_normal,100000,record_node,new node,payload,2960,1424,1536,51.9
-wal_normal,100000,record_node,new node,commit,4896,4832,64,1.3
-wal_normal,100000,record_node,re-record,total,10384,8192,2192,21.1
+wal_normal,100000,record_node,new node,event,1072,528,544,50.7
+wal_normal,100000,record_node,new node,payload,2288,1520,768,33.6
+wal_normal,100000,record_node,new node,commit,4944,5777,-833,-16.8
+wal_normal,100000,record_node,re-record,total,9745,9007,738,7.6
 wal_normal,100000,record_node,re-record,begin,1248,1232,16,1.3
 wal_normal,100000,record_node,re-record,event,1088,528,560,51.5
-wal_normal,100000,record_node,re-record,payload,2992,1440,1552,51.9
-wal_normal,100000,record_node,re-record,commit,4896,4832,64,1.3
-wal_normal,100000,record_node,retire,total,10496,8304,2192,20.9
-wal_normal,100000,record_node,retire,begin,1232,1216,16,1.3
+wal_normal,100000,record_node,re-record,payload,2304,1552,752,32.6
+wal_normal,100000,record_node,re-record,commit,4929,5775,-846,-17.2
+wal_normal,100000,record_node,retire,total,9856,8992,864,8.8
+wal_normal,100000,record_node,retire,begin,1216,1216,0,0.0
 wal_normal,100000,record_node,retire,event,1120,544,576,51.4
-wal_normal,100000,record_node,retire,payload,3072,1536,1536,50.0
-wal_normal,100000,record_node,retire,commit,4912,4832,80,1.6
-wal_normal,100000,record_edge,new edge,total,12688,7856,4832,38.1
+wal_normal,100000,record_node,retire,payload,2401,1632,769,32.0
+wal_normal,100000,record_node,retire,commit,4944,5680,-736,-14.9
+wal_normal,100000,record_edge,new edge,total,12016,9073,2943,24.5
 wal_normal,100000,record_edge,new edge,begin,1248,1232,16,1.3
-wal_normal,100000,record_edge,new edge,event,1120,528,592,52.9
-wal_normal,100000,record_edge,new edge,payload,5088,1040,4048,79.6
-wal_normal,100000,record_edge,new edge,commit,5024,4816,208,4.1
-wal_normal,100000,record_edge,re-record,total,13888,7872,6016,43.3
+wal_normal,100000,record_edge,new edge,event,1104,528,576,52.2
+wal_normal,100000,record_edge,new edge,payload,4400,1184,3216,73.1
+wal_normal,100000,record_edge,new edge,commit,5072,5921,-849,-16.7
+wal_normal,100000,record_edge,re-record,total,13264,9072,4192,31.6
 wal_normal,100000,record_edge,re-record,begin,1248,1232,16,1.3
-wal_normal,100000,record_edge,re-record,event,1120,528,592,52.9
-wal_normal,100000,record_edge,re-record,payload,6160,1056,5104,82.9
-wal_normal,100000,record_edge,re-record,commit,5120,4816,304,5.9
-wal_normal,100000,record_edge,retire,total,14656,8048,6608,45.1
+wal_normal,100000,record_edge,re-record,event,1104,544,560,50.7
+wal_normal,100000,record_edge,re-record,payload,5520,1216,4304,78.0
+wal_normal,100000,record_edge,re-record,commit,5184,5920,-736,-14.2
+wal_normal,100000,record_edge,retire,total,15103,9136,5967,39.5
 wal_normal,100000,record_edge,retire,begin,1232,1216,16,1.3
-wal_normal,100000,record_edge,retire,event,1152,544,608,52.8
-wal_normal,100000,record_edge,retire,payload,6992,1120,5872,84.0
-wal_normal,100000,record_edge,retire,commit,5089,4800,289,5.7
-wal_normal,100000,acquire_claim,,total,18385,11872,6513,35.4
+wal_normal,100000,record_edge,retire,event,1136,544,592,52.1
+wal_normal,100000,record_edge,retire,payload,6721,1248,5473,81.4
+wal_normal,100000,record_edge,retire,commit,5951,5872,79,1.3
+wal_normal,100000,acquire_claim,,total,18496,13408,5088,27.5
 wal_normal,100000,acquire_claim,,begin,1248,1232,16,1.3
 wal_normal,100000,acquire_claim,,event,1136,544,592,52.1
-wal_normal,100000,acquire_claim,,payload,8784,3264,5520,62.8
-wal_normal,100000,acquire_claim,,commit,6736,6624,112,1.7
-wal_normal,100000,retire_claim,,total,14480,11568,2912,20.1
+wal_normal,100000,acquire_claim,,payload,8080,3664,4416,54.7
+wal_normal,100000,acquire_claim,,commit,7921,7824,97,1.2
+wal_normal,100000,retire_claim,,total,13888,12255,1633,11.8
 wal_normal,100000,retire_claim,,begin,1232,1232,0,0.0
-wal_normal,100000,retire_claim,,event,1184,560,624,52.7
-wal_normal,100000,retire_claim,,payload,4768,2496,2272,47.7
-wal_normal,100000,retire_claim,,commit,6608,6496,112,1.7
-wal_normal,100000,transfer_claim,,total,33120,22480,10640,32.1
+wal_normal,100000,retire_claim,,event,1152,560,592,51.4
+wal_normal,100000,retire_claim,,payload,3552,2544,1008,28.4
+wal_normal,100000,retire_claim,,commit,7776,7792,-16,-0.2
+wal_normal,100000,transfer_claim,,total,31857,23775,8082,25.4
 wal_normal,100000,transfer_claim,,begin,1264,1248,16,1.3
-wal_normal,100000,transfer_claim,,event,1168,560,608,52.1
-wal_normal,100000,transfer_claim,,payload,18000,8224,9776,54.3
-wal_normal,100000,transfer_claim,,commit,12096,11952,144,1.2
+wal_normal,100000,transfer_claim,,event,1136,560,576,50.7
+wal_normal,100000,transfer_claim,,payload,15920,8655,7265,45.6
+wal_normal,100000,transfer_claim,,commit,13185,12976,209,1.6
 wal_normal,100000,empty_txn,BEGIN IMMEDIATE; COMMIT,total,1536,1360,176,11.5
-wal_normal,100000,event_only,SELECT last; INSERT VALUES,total,4688,4112,576,12.3
+wal_normal,100000,event_only,SELECT last; INSERT VALUES,total,4704,4129,575,12.2
 wal_normal,100000,event_only,SELECT last; INSERT VALUES,begin,1216,1216,0,0.0
-wal_normal,100000,event_only,SELECT last; INSERT VALUES,event,992,512,480,48.4
-wal_normal,100000,event_only,SELECT last; INSERT VALUES,commit,2256,2208,48,2.1
-wal_normal,100000,event_only,INSERT..SELECT RETURNING,total,5856,5536,320,5.5
-wal_normal,100000,event_only,INSERT..SELECT RETURNING,begin,1216,1232,-16,-1.3
-wal_normal,100000,event_only,INSERT..SELECT RETURNING,event,2048,1792,256,12.5
-wal_normal,100000,event_only,INSERT..SELECT RETURNING,commit,2368,2304,64,2.7
-memory,1000000,add_kind,,total,4400,2561,1839,41.8
+wal_normal,100000,event_only,SELECT last; INSERT VALUES,event,1008,543,465,46.1
+wal_normal,100000,event_only,SELECT last; INSERT VALUES,commit,2272,2176,96,4.2
+wal_normal,100000,event_only,INSERT..SELECT RETURNING,total,5728,5632,96,1.7
+wal_normal,100000,event_only,INSERT..SELECT RETURNING,begin,1232,1232,0,0.0
+wal_normal,100000,event_only,INSERT..SELECT RETURNING,event,2065,1824,241,11.7
+wal_normal,100000,event_only,INSERT..SELECT RETURNING,commit,2272,2352,-80,-3.5
+memory,1000000,add_kind,,total,3344,2640,704,21.1
 memory,1000000,add_kind,,begin,144,160,-16,-11.1
 memory,1000000,add_kind,,event,1088,720,368,33.8
-memory,1000000,add_kind,,payload,2672,1200,1472,55.1
+memory,1000000,add_kind,,payload,1584,1232,352,22.2
 memory,1000000,add_kind,,commit,336,320,16,4.8
-memory,1000000,retire_kind,,total,4720,2736,1984,42.0
-memory,1000000,retire_kind,,begin,144,144,0,0.0
-memory,1000000,retire_kind,,event,1104,720,384,34.8
-memory,1000000,retire_kind,,payload,2992,1408,1584,52.9
+memory,1000000,retire_kind,,total,3664,2768,896,24.5
+memory,1000000,retire_kind,,begin,160,160,0,0.0
+memory,1000000,retire_kind,,event,1072,720,352,32.8
+memory,1000000,retire_kind,,payload,1920,1392,528,27.5
 memory,1000000,retire_kind,,commit,336,320,16,4.8
-memory,1000000,record_node,new node,total,4960,3089,1871,37.7
-memory,1000000,record_node,new node,begin,144,160,-16,-11.1
-memory,1000000,record_node,new node,event,1120,736,384,34.3
-memory,1000000,record_node,new node,payload,3184,1728,1456,45.7
-memory,1000000,record_node,new node,commit,336,336,0,0.0
-memory,1000000,record_node,re-record,total,5008,3136,1872,37.4
+memory,1000000,record_node,new node,total,4288,3136,1152,26.9
+memory,1000000,record_node,new node,begin,160,160,0,0.0
+memory,1000000,record_node,new node,event,1104,752,352,31.9
+memory,1000000,record_node,new node,payload,2528,1744,784,31.0
+memory,1000000,record_node,new node,commit,352,336,16,4.5
+memory,1000000,record_node,re-record,total,4352,3152,1200,27.6
 memory,1000000,record_node,re-record,begin,160,160,0,0.0
-memory,1000000,record_node,re-record,event,1136,752,384,33.8
-memory,1000000,record_node,re-record,payload,3232,1760,1472,45.5
+memory,1000000,record_node,re-record,event,1120,752,368,32.9
+memory,1000000,record_node,re-record,payload,2576,1776,800,31.1
 memory,1000000,record_node,re-record,commit,336,320,16,4.8
-memory,1000000,record_node,retire,total,4928,3088,1840,37.3
-memory,1000000,record_node,retire,begin,160,160,0,0.0
-memory,1000000,record_node,retire,event,1120,720,400,35.7
-memory,1000000,record_node,retire,payload,3168,1744,1424,44.9
-memory,1000000,record_node,retire,commit,336,320,16,4.8
-memory,1000000,record_edge,new edge,total,7120,3088,4032,56.6
+memory,1000000,record_node,retire,total,4256,3104,1152,27.1
+memory,1000000,record_node,retire,begin,160,176,-16,-10.0
+memory,1000000,record_node,retire,event,1104,736,368,33.3
+memory,1000000,record_node,retire,payload,2512,1728,784,31.2
+memory,1000000,record_node,retire,commit,352,320,32,9.1
+memory,1000000,record_edge,new edge,total,6385,3120,3265,51.1
 memory,1000000,record_edge,new edge,begin,160,160,0,0.0
-memory,1000000,record_edge,new edge,event,1152,752,400,34.7
-memory,1000000,record_edge,new edge,payload,5328,1712,3616,67.9
-memory,1000000,record_edge,new edge,commit,352,320,32,9.1
-memory,1000000,record_edge,re-record,total,7680,3104,4576,59.6
+memory,1000000,record_edge,new edge,event,1136,752,384,33.8
+memory,1000000,record_edge,new edge,payload,4576,1712,2864,62.6
+memory,1000000,record_edge,new edge,commit,337,336,1,0.3
+memory,1000000,record_edge,re-record,total,6976,3105,3871,55.5
 memory,1000000,record_edge,re-record,begin,160,160,0,0.0
 memory,1000000,record_edge,re-record,event,1152,752,400,34.7
-memory,1000000,record_edge,re-record,payload,5888,1728,4160,70.7
+memory,1000000,record_edge,re-record,payload,5136,1728,3408,66.4
 memory,1000000,record_edge,re-record,commit,352,320,32,9.1
-memory,1000000,record_edge,retire,total,8400,3056,5344,63.6
+memory,1000000,record_edge,retire,total,7632,3104,4528,59.3
 memory,1000000,record_edge,retire,begin,160,160,0,0.0
-memory,1000000,record_edge,retire,event,1136,720,416,36.6
-memory,1000000,record_edge,retire,payload,6640,1712,4928,74.2
+memory,1000000,record_edge,retire,event,1120,736,384,34.3
+memory,1000000,record_edge,retire,payload,5824,1712,4112,70.6
 memory,1000000,record_edge,retire,commit,352,320,32,9.1
-memory,1000000,acquire_claim,,total,11425,5440,5985,52.4
-memory,1000000,acquire_claim,,begin,160,160,0,0.0
-memory,1000000,acquire_claim,,event,1232,800,432,35.1
-memory,1000000,acquire_claim,,payload,9200,3488,5712,62.1
-memory,1000000,acquire_claim,,commit,496,448,48,9.7
-memory,1000000,retire_claim,,total,8672,5888,2784,32.1
-memory,1000000,retire_claim,,begin,160,160,0,0.0
-memory,1000000,retire_claim,,event,1216,784,432,35.5
-memory,1000000,retire_claim,,payload,6592,4288,2304,35.0
+memory,1000000,acquire_claim,,total,10272,5472,4800,46.7
+memory,1000000,acquire_claim,,begin,176,160,16,9.1
+memory,1000000,acquire_claim,,event,1216,784,432,35.5
+memory,1000000,acquire_claim,,payload,8000,3472,4528,56.6
+memory,1000000,acquire_claim,,commit,496,464,32,6.5
+memory,1000000,retire_claim,,total,7408,6048,1360,18.4
+memory,1000000,retire_claim,,begin,176,160,16,9.1
+memory,1000000,retire_claim,,event,1200,784,416,34.7
+memory,1000000,retire_claim,,payload,5360,4416,944,17.6
 memory,1000000,retire_claim,,commit,480,448,32,6.7
-memory,1000000,transfer_claim,,total,24049,11360,12689,52.8
+memory,1000000,transfer_claim,,total,20368,11552,8816,43.3
 memory,1000000,transfer_claim,,begin,176,176,0,0.0
-memory,1000000,transfer_claim,,event,1392,880,512,36.8
-memory,1000000,transfer_claim,,payload,19744,8704,11040,55.9
-memory,1000000,transfer_claim,,commit,784,752,32,4.1
+memory,1000000,transfer_claim,,event,1360,880,480,35.3
+memory,1000000,transfer_claim,,payload,16543,8880,7663,46.3
+memory,1000000,transfer_claim,,commit,800,752,48,6.0
 memory,1000000,empty_txn,BEGIN IMMEDIATE; COMMIT,total,256,256,0,0.0
-memory,1000000,event_only,SELECT last; INSERT VALUES,total,1552,1200,352,22.7
+memory,1000000,event_only,SELECT last; INSERT VALUES,total,1552,1216,336,21.6
 memory,1000000,event_only,SELECT last; INSERT VALUES,begin,144,144,0,0.0
-memory,1000000,event_only,SELECT last; INSERT VALUES,event,1008,672,336,33.3
+memory,1000000,event_only,SELECT last; INSERT VALUES,event,1024,688,336,32.8
 memory,1000000,event_only,SELECT last; INSERT VALUES,commit,224,208,16,7.1
-memory,1000000,event_only,INSERT..SELECT RETURNING,total,2688,2416,272,10.1
+memory,1000000,event_only,INSERT..SELECT RETURNING,total,2672,2432,240,9.0
 memory,1000000,event_only,INSERT..SELECT RETURNING,begin,160,160,0,0.0
-memory,1000000,event_only,INSERT..SELECT RETURNING,event,2128,1840,288,13.5
-memory,1000000,event_only,INSERT..SELECT RETURNING,commit,224,224,0,0.0
-wal_normal,1000000,add_kind,,total,9968,7712,2256,22.6
+memory,1000000,event_only,INSERT..SELECT RETURNING,event,2112,1856,256,12.1
+memory,1000000,event_only,INSERT..SELECT RETURNING,commit,224,240,-16,-7.1
+wal_normal,1000000,add_kind,,total,8720,7712,1008,11.6
 wal_normal,1000000,add_kind,,begin,1232,1232,0,0.0
-wal_normal,1000000,add_kind,,event,1072,560,512,47.8
-wal_normal,1000000,add_kind,,payload,2592,896,1696,65.4
-wal_normal,1000000,add_kind,,commit,4880,4864,16,0.3
-wal_normal,1000000,retire_kind,,total,10416,7888,2528,24.3
+wal_normal,1000000,add_kind,,event,1040,560,480,46.2
+wal_normal,1000000,add_kind,,payload,1440,896,544,37.8
+wal_normal,1000000,add_kind,,commit,4800,4832,-32,-0.7
+wal_normal,1000000,retire_kind,,total,9137,7904,1233,13.5
 wal_normal,1000000,retire_kind,,begin,1232,1216,16,1.3
-wal_normal,1000000,retire_kind,,event,1088,560,528,48.5
-wal_normal,1000000,retire_kind,,payload,2896,1120,1776,61.3
-wal_normal,1000000,retire_kind,,commit,5072,4864,208,4.1
-wal_normal,1000000,record_node,new node,total,11232,8784,2448,21.8
+wal_normal,1000000,retire_kind,,event,1056,576,480,45.5
+wal_normal,1000000,retire_kind,,payload,1792,1120,672,37.5
+wal_normal,1000000,retire_kind,,commit,4896,4816,80,1.6
+wal_normal,1000000,record_node,new node,total,10688,9008,1680,15.7
 wal_normal,1000000,record_node,new node,begin,1248,1232,16,1.3
-wal_normal,1000000,record_node,new node,event,1152,560,592,51.4
-wal_normal,1000000,record_node,new node,payload,3872,2080,1792,46.3
-wal_normal,1000000,record_node,new node,commit,4816,4752,64,1.3
-wal_normal,1000000,record_node,re-record,total,11520,9104,2416,21.0
+wal_normal,1000000,record_node,new node,event,1152,576,576,50.0
+wal_normal,1000000,record_node,new node,payload,3184,2240,944,29.6
+wal_normal,1000000,record_node,new node,commit,4912,4816,96,2.0
+wal_normal,1000000,record_node,re-record,total,10768,9264,1504,14.0
 wal_normal,1000000,record_node,re-record,begin,1248,1232,16,1.3
-wal_normal,1000000,record_node,re-record,event,1168,576,592,50.7
-wal_normal,1000000,record_node,re-record,payload,4032,2224,1808,44.8
-wal_normal,1000000,record_node,re-record,commit,4913,4912,1,0.0
-wal_normal,1000000,record_node,retire,total,11313,8912,2401,21.2
-wal_normal,1000000,record_node,retire,begin,1217,1216,1,0.1
-wal_normal,1000000,record_node,retire,event,1168,560,608,52.1
-wal_normal,1000000,record_node,retire,payload,3904,2144,1760,45.1
-wal_normal,1000000,record_node,retire,commit,4864,4832,32,0.7
-wal_normal,1000000,record_edge,new edge,total,15184,8864,6320,41.6
+wal_normal,1000000,record_node,re-record,event,1152,576,576,50.0
+wal_normal,1000000,record_node,re-record,payload,3248,2288,960,29.6
+wal_normal,1000000,record_node,re-record,commit,4960,5008,-48,-1.0
+wal_normal,1000000,record_node,retire,total,10576,8992,1584,15.0
+wal_normal,1000000,record_node,retire,begin,1216,1216,0,0.0
+wal_normal,1000000,record_node,retire,event,1168,576,592,50.7
+wal_normal,1000000,record_node,retire,payload,3121,2192,929,29.8
+wal_normal,1000000,record_node,retire,commit,4912,4864,48,1.0
+wal_normal,1000000,record_edge,new edge,total,14080,8752,5328,37.8
 wal_normal,1000000,record_edge,new edge,begin,1248,1232,16,1.3
-wal_normal,1000000,record_edge,new edge,event,1184,560,624,52.7
-wal_normal,1000000,record_edge,new edge,payload,7601,2144,5457,71.8
-wal_normal,1000000,record_edge,new edge,commit,4961,4784,177,3.6
-wal_normal,1000000,record_edge,re-record,total,16768,8976,7792,46.5
-wal_normal,1000000,record_edge,re-record,begin,1248,1248,0,0.0
-wal_normal,1000000,record_edge,re-record,event,1200,576,624,52.0
-wal_normal,1000000,record_edge,re-record,payload,8945,2144,6801,76.0
-wal_normal,1000000,record_edge,re-record,commit,5184,4896,288,5.6
-wal_normal,1000000,record_edge,retire,total,17664,8897,8767,49.6
+wal_normal,1000000,record_edge,new edge,event,1168,576,592,50.7
+wal_normal,1000000,record_edge,new edge,payload,6608,2000,4608,69.7
+wal_normal,1000000,record_edge,new edge,commit,4880,4784,96,2.0
+wal_normal,1000000,record_edge,re-record,total,16032,9040,6992,43.6
+wal_normal,1000000,record_edge,re-record,begin,1248,1232,16,1.3
+wal_normal,1000000,record_edge,re-record,event,1184,576,608,51.4
+wal_normal,1000000,record_edge,re-record,payload,8176,2144,6032,73.8
+wal_normal,1000000,record_edge,re-record,commit,5232,4928,304,5.8
+wal_normal,1000000,record_edge,retire,total,16896,8928,7968,47.2
 wal_normal,1000000,record_edge,retire,begin,1232,1216,16,1.3
-wal_normal,1000000,record_edge,retire,event,1216,560,656,53.9
-wal_normal,1000000,record_edge,retire,payload,9856,2128,7728,78.4
-wal_normal,1000000,record_edge,retire,commit,5105,4880,225,4.4
-wal_normal,1000000,acquire_claim,,total,22688,13760,8928,39.4
-wal_normal,1000000,acquire_claim,,begin,1264,1248,16,1.3
-wal_normal,1000000,acquire_claim,,event,1232,592,640,51.9
-wal_normal,1000000,acquire_claim,,payload,12928,5392,7536,58.3
-wal_normal,1000000,acquire_claim,,commit,6640,6528,112,1.7
-wal_normal,1000000,retire_claim,,total,16880,13585,3295,19.5
-wal_normal,1000000,retire_claim,,begin,1248,1232,16,1.3
-wal_normal,1000000,retire_claim,,event,1232,592,640,51.9
-wal_normal,1000000,retire_claim,,payload,6816,4240,2576,37.8
-wal_normal,1000000,retire_claim,,commit,6464,6304,160,2.5
-wal_normal,1000000,transfer_claim,,total,37601,25520,12081,32.1
-wal_normal,1000000,transfer_claim,,begin,1264,1264,0,0.0
-wal_normal,1000000,transfer_claim,,event,1232,608,624,50.6
-wal_normal,1000000,transfer_claim,,payload,22944,11664,11280,49.2
-wal_normal,1000000,transfer_claim,,commit,11376,11281,95,0.8
+wal_normal,1000000,record_edge,retire,event,1168,576,592,50.7
+wal_normal,1000000,record_edge,retire,payload,9104,2160,6944,76.3
+wal_normal,1000000,record_edge,retire,commit,5184,4880,304,5.9
+wal_normal,1000000,acquire_claim,,total,21455,13472,7983,37.2
+wal_normal,1000000,acquire_claim,,begin,1248,1248,0,0.0
+wal_normal,1000000,acquire_claim,,event,1200,592,608,50.7
+wal_normal,1000000,acquire_claim,,payload,11791,5264,6527,55.4
+wal_normal,1000000,acquire_claim,,commit,6528,6288,240,3.7
+wal_normal,1000000,retire_claim,,total,15792,14320,1472,9.3
+wal_normal,1000000,retire_claim,,begin,1232,1232,0,0.0
+wal_normal,1000000,retire_claim,,event,1200,592,608,50.7
+wal_normal,1000000,retire_claim,,payload,5616,4656,960,17.1
+wal_normal,1000000,retire_claim,,commit,6624,6848,-224,-3.4
+wal_normal,1000000,transfer_claim,,total,35711,26960,8751,24.5
+wal_normal,1000000,transfer_claim,,begin,1264,1248,16,1.3
+wal_normal,1000000,transfer_claim,,event,1232,624,608,49.4
+wal_normal,1000000,transfer_claim,,payload,20655,12448,8207,39.7
+wal_normal,1000000,transfer_claim,,commit,12096,11984,112,0.9
 wal_normal,1000000,empty_txn,BEGIN IMMEDIATE; COMMIT,total,1536,1360,176,11.5
-wal_normal,1000000,event_only,SELECT last; INSERT VALUES,total,4624,4096,528,11.4
+wal_normal,1000000,event_only,SELECT last; INSERT VALUES,total,4720,4160,560,11.9
 wal_normal,1000000,event_only,SELECT last; INSERT VALUES,begin,1216,1216,0,0.0
-wal_normal,1000000,event_only,SELECT last; INSERT VALUES,event,1008,528,480,47.6
-wal_normal,1000000,event_only,SELECT last; INSERT VALUES,commit,2192,2160,32,1.5
-wal_normal,1000000,event_only,INSERT..SELECT RETURNING,total,5728,5488,240,4.2
-wal_normal,1000000,event_only,INSERT..SELECT RETURNING,begin,1232,1217,15,1.2
-wal_normal,1000000,event_only,INSERT..SELECT RETURNING,event,2096,1824,272,13.0
-wal_normal,1000000,event_only,INSERT..SELECT RETURNING,commit,2240,2240,0,0.0
+wal_normal,1000000,event_only,SELECT last; INSERT VALUES,event,1024,544,480,46.9
+wal_normal,1000000,event_only,SELECT last; INSERT VALUES,commit,2272,2208,64,2.8
+wal_normal,1000000,event_only,INSERT..SELECT RETURNING,total,5824,5472,352,6.0
+wal_normal,1000000,event_only,INSERT..SELECT RETURNING,begin,1232,1232,0,0.0
+wal_normal,1000000,event_only,INSERT..SELECT RETURNING,event,2080,1824,256,12.3
+wal_normal,1000000,event_only,INSERT..SELECT RETURNING,commit,2288,2208,80,3.5

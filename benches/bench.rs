@@ -919,7 +919,7 @@ fn measure_open(cfg: Cfg, dir: &str, stamped: &str, out: &mut Out) {
         let t = Instant::now();
         let c = Connection::open(&copy).unwrap();
         pragmas(&c, cfg);
-        assert_eq!(stamp(&c), (0x464C5947, 1));
+        assert_eq!(stamp(&c), (0x464C5947, 3));
         let d = ns(t);
         let _: i64 = c
             .query_row("SELECT recorded_at FROM event_clock", [], |r| r.get(0))
