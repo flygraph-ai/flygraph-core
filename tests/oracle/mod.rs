@@ -1,24 +1,3 @@
-//! Executable oracle: mechanical translation of `GraphStoreSpec` (Lean 4).
-//!
-//! Lean is the spec of *meaning*. This file is the spec `proptest` can call.
-//! `schema.sql` / `GraphStore` must agree with `Oracle::step`. If they disagree,
-//! SQLite is wrong (unless Lean itself is amended).
-//!
-//! Encoding: newest-first `Vec`s (index 0 = latest append), matching Lean lists.
-//! No rusqlite. No wall clock. No `unwrap` in `step`.
-//!
-//! Frozen choices copied from Lean (do not "improve" them here):
-//! - Live `edge_id` may be re-recorded (latest-wins). Identity is not immutable.
-//! - `"retired"` is an always-active write kind (seed; never retired).
-//! - First node assertion need not use kind `"node"`.
-//! - Brand-new `node_id` + kind `"retired"` is a legal tombstone.
-//! - `ClaimId` is mandatory (wrapper generates UUID v4 when the public API
-//!   passes `None`).
-//! - Extra guards kept: retire-node value must be `None`; `expires_at > recorded_at`.
-//!
-//! Drop this file at `tests/oracle.rs`, or `mod oracle;` from a differential
-//! test. `rustc --test oracle.rs` runs the sharp-case suite with no deps.
-
 #![allow(dead_code)]
 
 use std::fmt;
@@ -35,7 +14,6 @@ pub const K_NODE: &str = "node";
 pub const K_LINK: &str = "link";
 pub const K_LEASE: &str = "lease";
 
-/// Seed kinds in AGENTS.md / Lean declaration order.
 pub const SEED_KINDS: [&str; 4] = [K_RETIRED, K_NODE, K_LINK, K_LEASE];
 
 pub fn is_seed_kind(k: &str) -> bool {
@@ -123,7 +101,6 @@ pub struct ClaimRow {
     pub expires_at: Timestamp,
 }
 
-/// Strictly append-only storage state (newest rows at index 0).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct GraphState {
     pub events: Vec<EventRow>,
@@ -133,7 +110,6 @@ pub struct GraphState {
     pub claims: Vec<ClaimRow>,
 }
 
-/// Active snapshots used by differential tests (Lean view equivalents).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshots {
     pub vocab_version: u64,
@@ -179,8 +155,6 @@ pub enum WriteOp {
 }
 
 impl GraphState {
-    /// Event #1, `V` @ v1. Seed kinds are prepended in reverse declaration order
-    /// so the list head matches Lean (`lease` at index 0).
     pub fn init(t0: Timestamp) -> Self {
         let events = vec![EventRow {
             event_id: 1,
@@ -205,7 +179,6 @@ impl GraphState {
         }
     }
 
-    /// Idempotent `GraphStore::open`: seed Event #1 iff the store is empty.
     pub fn open_or_init(existing: Option<GraphState>, t0: Timestamp) -> GraphState {
         match existing {
             Some(s) => s,
@@ -239,7 +212,6 @@ impl GraphState {
         self.kind_exists(k) && !self.kind_retired(k)
     }
 
-    /// `active_vocabulary` view.
     pub fn active_vocabulary(&self) -> Vec<Kind> {
         self.vocab
             .iter()
@@ -262,7 +234,6 @@ impl GraphState {
         self.node_exists(nid) && !self.node_retired(nid)
     }
 
-    /// Latest-wins per `(node_id, kind)` for non-retired nodes (grandfathers retired kinds).
     pub fn active_nodes(&self) -> Vec<NodeRow> {
         let mut seen: Vec<(NodeId, Kind)> = Vec::new();
         let mut out = Vec::new();
@@ -288,7 +259,6 @@ impl GraphState {
             .any(|e| e.edge_id == eid && e.kind == K_RETIRED)
     }
 
-    /// Latest row's endpoints for `eid` (newest-first `find?`).
     pub fn edge_endpoints(&self, eid: &str) -> Option<(NodeId, NodeId)> {
         self.edges
             .iter()
@@ -296,7 +266,6 @@ impl GraphState {
             .map(|e| (e.src_node_id.clone(), e.dst_node_id.clone()))
     }
 
-    /// Latest non-retired edge whose src and dst are both active.
     pub fn active_edges(&self) -> Vec<EdgeRow> {
         let mut seen: Vec<EdgeId> = Vec::new();
         let mut out = Vec::new();
@@ -328,7 +297,6 @@ impl GraphState {
             .any(|c| c.claim_id == cid && c.kind == K_RETIRED)
     }
 
-    /// `active_claims(as_of)`: non-retired `"lease"` rows where `as_of < expires_at`.
     pub fn active_claims(&self, as_of: Timestamp) -> Vec<ClaimRow> {
         self.claims
             .iter()
@@ -359,7 +327,6 @@ impl GraphState {
         }
     }
 
-    /// Apply `op` at `now`. On success, `self` is replaced by the successor.
     pub fn apply(&mut self, now: Timestamp, op: WriteOp) -> Result<EventId, StoreError> {
         let (eid, next) = step(self, now, op)?;
         *self = next;
@@ -367,12 +334,10 @@ impl GraphState {
     }
 }
 
-/// Clamped monotonic event clock: `max(last_recorded_at, now)`.
 pub fn next_event(s: &GraphState, now: Timestamp) -> EventRow {
     s.next_event(now)
 }
 
-/// The 7 core writes. Lean `step`. One `EventId` per successful op, including transfer.
 pub fn step(
     s: &GraphState,
     now: Timestamp,
@@ -636,7 +601,6 @@ pub fn step(
             };
             let mut next = s.clone();
             next.events.insert(0, ev.clone());
-            // Lean: acquireRow :: retireRow :: s.claims
             next.claims.insert(0, retire_row);
             next.claims.insert(0, acquire_row);
             Ok((ev.event_id, next))
@@ -797,7 +761,6 @@ mod tests {
             T0,
             node("n1", "node", Some("ignored-label-value-ok")),
         );
-        // latest-wins per (n1, node)
         let active = s.active_nodes();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].value.as_deref(), Some("ignored-label-value-ok"));
@@ -892,7 +855,6 @@ mod tests {
         ok(&mut s, T0, node("b", K_NODE, None));
         ok(&mut s, T0, node("c", K_NODE, None));
         ok(&mut s, T0, edge("e1", "a", "b", K_LINK));
-        // live re-record (Lean option A): latest endpoints become a->c
         ok(&mut s, T0, edge("e1", "a", "c", K_LINK));
         match err(&s, T0, edge("e1", "a", "b", K_RETIRED)) {
             StoreError::InvariantViolation(m) => {
@@ -926,15 +888,10 @@ mod tests {
             }
             e => panic!("{e:?}"),
         }
-        // at recorded_at == T0+50, as_of < expires is false for c1 (exp = T0+50)
         ok(&mut s, T0 + 50, acquire("n1", "bob", T0 + 80, "c2"));
         let live = s.active_claims(T0 + 50);
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].claim_id, "c2");
-        // Lean mutex is only stated for t >= lastRecordedAt. At a historical
-        // as_of strictly before c2's recorded_at, both un-retired leases still
-        // satisfy `as_of < expires_at`, so the *view* overlaps. That is a
-        // known spec gap, not an oracle bug. SQL should match this view.
         assert_eq!(s.last_recorded_at(), T0 + 50);
         assert_eq!(s.active_claims(s.last_recorded_at()).len(), 1);
         assert_eq!(s.active_claims(T0 + 49).len(), 2);
@@ -945,7 +902,6 @@ mod tests {
         let mut s = GraphState::init(T0);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(&mut s, T0, acquire("n1", "alice", T0 + 10, "c1"));
-        // clock well past expiry, un-retired
         let eid = ok(
             &mut s,
             T0 + 100,
@@ -953,7 +909,7 @@ mod tests {
                 claim_id: "c1".into(),
             },
         );
-        assert_eq!(eid, 4); // events: seed, record_node, acquire, retire
+        assert_eq!(eid, 4);
         match err(
             &s,
             T0 + 100,
@@ -1006,7 +962,6 @@ mod tests {
             .find(|c| c.claim_id == "c1" && c.kind == K_RETIRED)
             .unwrap();
         assert_eq!(retired.event_id, eid, "retire + acquire share EventId");
-        // newest-first: acquireRow then retireRow
         assert_eq!(s.claims[0].claim_id, "c2");
         assert_eq!(s.claims[1].claim_id, "c1");
         assert_eq!(s.claims[1].kind, K_RETIRED);
@@ -1061,7 +1016,7 @@ mod tests {
         let mut s = GraphState::init(T0);
         ok(&mut s, T0 + 50, node("n1", K_NODE, None));
         assert_eq!(s.last_recorded_at(), T0 + 50);
-        ok(&mut s, 0, node("n1", K_NODE, Some("x"))); // now < last
+        ok(&mut s, 0, node("n1", K_NODE, Some("x")));
         assert_eq!(s.last_recorded_at(), T0 + 50);
         assert_eq!(s.last_event_id(), 3);
         assert!(s.events.windows(2).all(|w| w[0].event_id > w[1].event_id));
