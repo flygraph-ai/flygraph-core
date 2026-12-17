@@ -13,15 +13,18 @@ use oracle::{GraphState, VocabAction, WriteOp};
 use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::strategy::ValueTree;
-use proptest::test_runner::{Config, FailurePersistence, PersistedSeed, TestRunner};
+use proptest::test_runner::{
+    Config, FailurePersistence, PersistedSeed, RngAlgorithm, TestRng, TestRunner,
+};
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use rusqlite::{Connection, OpenFlags};
 
 const LEAN_MODEL: &str = include_str!("flygraph-core.lean");
 const LEAN_TRACE: &str = include_str!("flygraph-core-trace.lean");
 const LEAN_SEQUENCES: usize = 64;
-const SEED_DIR: &str = "proptest-regressions";
-const SEED_FILE: &str = "proptest-regressions/differential.txt";
+const SEED_DIR: &str = "tests/proptest-regressions";
+const SEED_FILE: &str = "tests/proptest-regressions/differential.txt";
+const LEAN_CASE_FILE: &str = "tests/proptest-regressions/lean.txt";
 
 const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const EDGES: [&str; 3] = ["e1", "e2", "e3"];
@@ -34,17 +37,30 @@ const ROW_KINDS: [&str; 10] = [
 #[derive(Clone, Debug)]
 struct SeedFile;
 
-fn saved_seeds() -> Vec<String> {
-    std::fs::read_to_string(SEED_FILE)
+fn saved_lines(path: &str) -> Vec<String> {
+    std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .map(String::from)
         .collect()
 }
 
+fn save_line(path: &str, line: &str) {
+    if saved_lines(path).iter().any(|saved| saved == line) {
+        return;
+    }
+    std::fs::create_dir_all(SEED_DIR).expect("create seed dir");
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .expect("open seed file");
+    writeln!(file, "{line}").expect("save seed");
+}
+
 impl FailurePersistence for SeedFile {
     fn load_persisted_failures2(&self, _: Option<&'static str>) -> Vec<PersistedSeed> {
-        saved_seeds()
+        saved_lines(SEED_FILE)
             .iter()
             .map(|line| line.parse().expect("every seed file line is a seed"))
             .collect()
@@ -56,17 +72,7 @@ impl FailurePersistence for SeedFile {
         seed: PersistedSeed,
         _: &dyn Debug,
     ) {
-        let seed = seed.to_string();
-        if saved_seeds().contains(&seed) {
-            return;
-        }
-        std::fs::create_dir_all(SEED_DIR).expect("create seed dir");
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(SEED_FILE)
-            .expect("open seed file");
-        writeln!(file, "{seed}").expect("save seed");
+        save_line(SEED_FILE, &seed.to_string());
     }
 
     fn box_clone(&self) -> Box<dyn FailurePersistence> {
@@ -728,9 +734,24 @@ fn render_state(graph: &GraphState, out: &mut Vec<String>) {
     out.push("end".to_string());
 }
 
-fn oracle_trace(mut model: Model, steps: &[Step], out: &mut Vec<String>) -> Vec<String> {
+struct LeanCase {
+    seed: [u8; 32],
+    index: usize,
+    steps: String,
+    expected: Vec<String>,
+}
+
+impl LeanCase {
+    fn saved_as(&self) -> String {
+        let seed: String = self.seed.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("{seed} {}", self.index)
+    }
+}
+
+fn oracle_trace(seed: [u8; 32], index: usize, mut model: Model, steps: &[Step]) -> LeanCase {
     let mut lean_steps = Vec::new();
-    render_reads(&model.graph, 0, out);
+    let mut expected = Vec::new();
+    render_reads(&model.graph, 0, &mut expected);
     for step in steps {
         model = Model::apply(model, step);
         let applied = model.last.as_ref().expect("the model applied this step");
@@ -741,14 +762,56 @@ fn oracle_trace(mut model: Model, steps: &[Step], out: &mut Vec<String>) -> Vec<
             applied.probe,
             lean_op(&applied.op)
         ));
-        out.push(match &applied.expected {
+        expected.push(match &applied.expected {
             Ok(event_id) => format!("ok {event_id}"),
             Err(error) => render_error(error),
         });
-        render_reads(&model.graph, applied.probe, out);
+        render_reads(&model.graph, applied.probe, &mut expected);
     }
-    render_state(&model.graph, out);
-    lean_steps
+    render_state(&model.graph, &mut expected);
+    LeanCase {
+        seed,
+        index,
+        steps: lean_steps.join(",\n"),
+        expected,
+    }
+}
+
+fn lean_cases(seed: [u8; 32], keep: impl Fn(usize) -> bool, count: usize) -> Vec<LeanCase> {
+    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &seed);
+    let mut runner = TestRunner::new_with_rng(Config::default(), rng);
+    let strategy = Model::sequential_strategy(1..80);
+    let mut cases = Vec::new();
+    for index in 0..count {
+        let (model, steps, _) = strategy
+            .new_tree(&mut runner)
+            .expect("a generated sequence")
+            .current();
+        if keep(index) {
+            cases.push(oracle_trace(seed, index, model, &steps));
+        }
+    }
+    cases
+}
+
+fn saved_lean_case(line: &str) -> LeanCase {
+    let (hex, index) = line.split_once(' ').expect("a seed and an index");
+    let index: usize = index.parse().expect("a sequence index");
+    assert_eq!(hex.len(), 64, "a 32-byte seed");
+    let mut seed = [0u8; 32];
+    for (byte, at) in seed.iter_mut().zip((0..64).step_by(2)) {
+        *byte = u8::from_str_radix(&hex[at..at + 2], 16).expect("a hex seed");
+    }
+    lean_cases(seed, |i| i == index, index + 1)
+        .pop()
+        .expect("the saved sequence")
+}
+
+fn fresh_seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    seed
 }
 
 fn run_lean(source: &str) -> Vec<String> {
@@ -773,36 +836,36 @@ fn run_lean(source: &str) -> Vec<String> {
 
 #[test]
 fn lean_model_agrees_with_oracle() {
-    let mut runner = TestRunner::default();
-    let strategy = Model::sequential_strategy(1..80);
+    let mut cases: Vec<LeanCase> = saved_lines(LEAN_CASE_FILE)
+        .iter()
+        .map(|line| saved_lean_case(line))
+        .collect();
+    cases.extend(lean_cases(fresh_seed(), |_| true, LEAN_SEQUENCES));
     let mut source = format!("{LEAN_MODEL}\n{LEAN_TRACE}\n");
-    let mut expected = Vec::new();
-    let mut sequences = Vec::new();
-    for _ in 0..LEAN_SEQUENCES {
-        let (model, steps, _) = strategy
-            .new_tree(&mut runner)
-            .expect("a generated sequence")
-            .current();
-        let start = expected.len();
-        let lean_steps = oracle_trace(model, &steps, &mut expected).join(",\n");
+    for case in &cases {
         source.push_str(&format!(
-            "open GraphStoreSpec in\n#eval IO.println (\"\\n\".intercalate (trace 0 [\n{lean_steps}]))\n"
+            "open GraphStoreSpec in\n#eval IO.println (\"\\n\".intercalate (trace 0 [\n{}]))\n",
+            case.steps
         ));
-        sequences.push((start, lean_steps));
     }
     let got = run_lean(&source);
-    let diverged = (0..expected.len().max(got.len())).find(|&i| expected.get(i) != got.get(i));
-    if let Some(line) = diverged {
-        let (start, lean_steps) = sequences
-            .iter()
-            .rev()
-            .find(|(start, _)| *start <= line)
-            .expect("a sequence contains the line");
+    let traces: Vec<&[String]> = got.split_inclusive(|line| line == "end").collect();
+    assert_eq!(traces.len(), cases.len(), "one trace per sequence");
+    let diverged = cases
+        .iter()
+        .zip(&traces)
+        .find(|(case, trace)| case.expected != **trace);
+    if let Some((case, trace)) = diverged {
+        save_line(LEAN_CASE_FILE, &case.saved_as());
+        let line = (0..case.expected.len().max(trace.len()))
+            .find(|&i| case.expected.get(i) != trace.get(i))
+            .expect("a differing line");
         panic!(
-            "Lean and the oracle diverge at trace line {} of this sequence:\n  oracle: {:?}\n  lean:   {:?}\nsteps (reopen, now, probe, op):\n{lean_steps}",
-            line - start,
-            expected.get(line),
-            got.get(line)
+            "Lean and the oracle diverge at trace line {line} of sequence {}, saved in {LEAN_CASE_FILE}:\n  oracle: {:?}\n  lean:   {:?}\nsteps (reopen, now, probe, op):\n{}",
+            case.saved_as(),
+            case.expected.get(line),
+            trace.get(line),
+            case.steps
         );
     }
 }
