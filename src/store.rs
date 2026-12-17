@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x464C_5947;
-const USER_VERSION: i64 = 1;
+const USER_VERSION: i64 = 2;
 
 const READ_STAMP: &str = "SELECT (SELECT application_id FROM pragma_application_id), \
      (SELECT user_version FROM pragma_user_version), (SELECT COUNT(*) FROM sqlite_schema)";

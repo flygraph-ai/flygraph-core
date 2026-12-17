@@ -231,7 +231,7 @@ fn store_file_is_stamped_and_in_wal_mode() {
         .expect("journal_mode");
     assert_eq!(mode, "wal");
     assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-    assert_eq!(scalar(&conn, "PRAGMA user_version"), 1);
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 2);
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn open_rejects_files_it_did_not_stamp() {
         .expect("foreign schema");
     let future = dir.0.join("future.db");
     raw(&future)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 2")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 3")
         .expect("future stamp");
     let junk = dir.0.join("junk.db");
     std::fs::write(&junk, [0x5A_u8; 4096]).expect("junk file");

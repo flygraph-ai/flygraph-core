@@ -750,7 +750,6 @@ fn run_seed(
         let len = rng.range((max_len / 4).max(1) as i64, max_len as i64) as u64;
         let extreme = rng.chance(10);
         let bias = rng.chance(50);
-        let rerun_schema = rng.chance(5);
         let mut fresh = 0u64;
         let mut hist: Vec<(i64, WriteOp)> = Vec::new();
         if let Some(d) = {
@@ -782,18 +781,6 @@ fn run_seed(
                     ));
                 }
                 break;
-            }
-            if rerun_schema && i == len / 2 {
-                c.execute_batch(&format!("BEGIN IMMEDIATE;\n{schema}\nCOMMIT;"))
-                    .expect("schema rerun");
-                let d = diff_full(&db_full(&c), &oracle_full(&s));
-                if !d.is_empty() {
-                    st.mismatch_count += 1;
-                    st.mismatches.push(format!(
-                        "seed {seed} seq {seq} step {i}: schema re-run changed state\n{d}"
-                    ));
-                    break;
-                }
             }
         }
     }
@@ -1278,13 +1265,13 @@ fn main() {
         Ok(v) => {
             assert!(
                 SCHEMA
-                    .matches("SELECT 1, 0 WHERE NOT EXISTS (SELECT 1 FROM events)")
+                    .matches("INSERT INTO events (event_id, recorded_at) VALUES (1, 0);")
                     .count()
                     == 1
             );
             SCHEMA.replacen(
-                "SELECT 1, 0 WHERE NOT EXISTS (SELECT 1 FROM events)",
-                &format!("SELECT 1, {v} WHERE NOT EXISTS (SELECT 1 FROM events)"),
+                "INSERT INTO events (event_id, recorded_at) VALUES (1, 0);",
+                &format!("INSERT INTO events (event_id, recorded_at) VALUES (1, {v});"),
                 1,
             )
         }
