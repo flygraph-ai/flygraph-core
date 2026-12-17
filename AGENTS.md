@@ -42,6 +42,7 @@ Keep the layout flat (max 2 directory levels; **no** `utils.rs`, `helpers.rs`, o
 | Path | EDIT | NOTE |
 |---|---|---|
 |`tests/flygraph-core.lean`| READ ONLY | Formal lean proof of graph algebra |
+|`tests/flygraph-core-lemmas.lean`| READ ONLY | Lemmas about the model's `step`; compiles only together with the model (Section 7) |
 |`tests/oracle/mod.rs`| READ ONLY | oracle implementation of lean proof, do not call from src or modify file |
 
 ---
@@ -100,11 +101,11 @@ A `claim_id` is stored as lowercase hyphenated text (`Uuid`'s default `Display` 
 ---
 
 ## 5. Non-Negotiable System Invariants
-These invariants must be enforced by SQLite constraints/triggers and tested by `proptest`. The Lean 4 model (`tests/flygraph-core.lean`) covers them only in part, so the schema and the tests carry the rest:
+These invariants must be enforced by SQLite constraints/triggers and tested by `proptest`. The Lean 4 model (`tests/flygraph-core.lean`) and its lemmas (`tests/flygraph-core-lemmas.lean`) cover them only in part, so the schema and the tests carry the rest:
 
-- **Proved:** #1, #2, #4, and the seed lock of #3.
+- **Proved:** #1, #2, #4, and #3 (the seed lock in the model, the `+1` version step in the lemmas).
 - **Proved in a weaker form:** #5 — two active leases on one node must share a `claim_id`, which is "at most one" only together with #6.
-- **True of the model's `step`, with no theorem stating it:** the `+1` version step of #3, #6, #7.
+- **True of the model's `step`, with no theorem stating it:** #6, #7.
 - **True by definition in the model:** #8 (a property of the `activeEdges` read) and #10 (`open_idempotent` says nothing about SQLite).
 - **Not modelled:** #9.
 
@@ -113,10 +114,10 @@ These invariants must be enforced by SQLite constraints/triggers and tested by `
 3. **Seed Lock & Monotonic Vocabulary Version:** `V` starts at `version = 1` containing `"retired"`, `"node"`, `"link"`, and `"lease"`. Those 4 seed kinds can never be retired, and every `add_kind` or `retire_kind` strictly increments `V.version` by `+1`.
 4. **Vocabulary Integrity:** Every `kind` on `n`, `e`, and `c` must exist in `vocabulary` (enforced via FK).
 5. **Claim Mutual Exclusion:** At the current event clock and any later timestamp (`t >= ` the latest `recorded_at`), each `node_id` has **at most one** active `"lease"` claim (`kind = 'lease'`, not retired, `t < expires_at`). Nothing is claimed for timestamps before the latest event.
-6. **Fresh Claim IDs:** Every new lease must use a unique `claim_id` (UUID v4) so it never collides with a historical `"retired"` tombstone.
+6. **Fresh Claim IDs:** Every new lease must use a unique `claim_id` so it never collides with a historical `"retired"` tombstone. The store generates a UUID v4 when the caller passes `None`; a supplied `Uuid` is accepted in any version as long as it is unused.
 7. **Zero-Gap Transfers:** Renewal and handover execute `retire_claim` + `acquire_claim` inside a single `BEGIN IMMEDIATE` transaction.
 8. **No Dangling Edges:** `active_edges` must only return edges whose `src_node_id` and `dst_node_id` are both in `active_nodes`.
-9. **Serialized Writes:** All write transactions must use `BEGIN IMMEDIATE` (`TransactionBehavior::Immediate`) with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`.
+9. **Serialized Writes:** All write transactions must use `BEGIN IMMEDIATE` (`TransactionBehavior::Immediate`) with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`. An in-memory store cannot use WAL and reports `memory` instead; `open` returns `StoreError::Storage` for any other journal mode.
 10. **Idempotent Initialization:** Calling `GraphStore::open(path)` on an already-initialized database file succeeds cleanly without duplicating Event `#1` or altering existing history.
 
 ---
@@ -150,9 +151,9 @@ cargo test
 | **Packaging** | `src/schema.sql` is embedded at compile time and included in `cargo package --list` |
 | **Formatting (`cargo fmt`)** | 100% formatted with zero diff |
 | **Lint & Complexity (`clippy`)** | Zero warnings; `.unwrap()` and `.expect()` banned in `src/`; `cognitive-complexity-threshold = 10` in `clippy.toml` |
-| **Property-Based Suite (`proptest`)** | `proptest-state-machine` passes with **≥200 cases** against `Connection::open_in_memory()` verifying Invariants #1–#9 |
+| **Property-Based Suite (`proptest`)** | `proptest-state-machine` passes with **≥200 cases** against `Connection::open_in_memory()` verifying Invariants #1–#9, except the WAL clause of #9, which an in-memory store cannot exercise and `tests/schema.rs` checks on disk |
 | **Schema & Re-Open Tests** | Direct SQL `UPDATE`/`DELETE`/seed-retirement/clock-rewind/lease-overlap raise SQLite `ABORT`; opening the same temp DB file twice preserves exact `events` count and `V.version` (Invariant #10) |
 | **SQLite Versions** | `src/schema.sql` as locked (199 lines, `user_version = 1`) verified 2026-12-16 on SQLite 3.45.1 (init, re-open, guards) and on 3.55.0, which `rusqlite` 0.44 bundles (differential against `tests/oracle/mod.rs`). 3.45.1 is the minimum supported version; nothing older is tested |
-| **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output. Verified 2026-12-15 on Lean 4.37.0: core Lean only (no Mathlib, no Lake project), 4 theorems (`open_idempotent`, `init_wellFormed`, `step_is_append_only`, `step_preserves_wellFormed`), no `sorry`, only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`) |
+| **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output, and so does `cat tests/flygraph-core.lean tests/flygraph-core-lemmas.lean \| lean --stdin`; the lemma file reopens the model's namespace and does not compile on its own. Verified 2026-12-17 on Lean 4.37.0: core Lean only (no Mathlib, no Lake project). The model has 4 theorems (`open_idempotent`, `init_wellFormed`, `step_is_append_only`, `step_preserves_wellFormed`) and the lemma file 6 (`step_event_id_and_clock`, `step_clock`, `step_vocab_version`, `vocab_version_addKind`, `vocab_version_retireKind`, `vocab_untouched`). No `sorry`, only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`), and neither file contains comments |
 | **LOC Budget** | Core library stays within **800–1,500 LOC** (hard ceiling: **2,500 LOC**) |
 
