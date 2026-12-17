@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+silent() {
+  local out status=0
+  out=$("$@" 2>&1) || status=$?
+  if [ -n "$out" ] || [ "$status" -ne 0 ]; then
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+}
+cargo check --locked
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+cargo test
+silent lean tests/flygraph-core.lean
+silent lean --stdin < <(cat tests/flygraph-core.lean tests/flygraph-core-lemmas.lean)
