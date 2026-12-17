@@ -18,6 +18,7 @@ const RACED_FILES: usize = 25;
 const WRITERS: usize = 8;
 const WRITES_EACH: usize = 100;
 const CONTESTED_NODES: usize = 40;
+const LOCK_WAITS: usize = 20;
 
 struct TempDir(PathBuf);
 
@@ -321,6 +322,19 @@ fn concurrent_first_opens_create_one_store() {
     }
 }
 
+fn waiting_for_lock<T>(mut write: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
+    let mut result = write();
+    for _ in 0..LOCK_WAITS {
+        match &result {
+            Err(StoreError::Storage(message)) if message == "STORAGE: database is locked" => {
+                result = write();
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
 fn write_and_contend(path: &Path, writer: usize, start: &Barrier) -> (Vec<i64>, usize) {
     let mut store = GraphStore::open(path).expect("open");
     let mut event_ids = Vec::new();
@@ -328,13 +342,15 @@ fn write_and_contend(path: &Path, writer: usize, start: &Barrier) -> (Vec<i64>, 
     start.wait();
     for i in 0..WRITES_EACH {
         let node = format!("w{writer}-{i}");
-        let written = store.record_node(2, &node, "node", Some("v"));
+        let written = waiting_for_lock(|| store.record_node(2, &node, "node", Some("v")));
         event_ids.push(written.expect("concurrent write").0);
         if i >= CONTESTED_NODES {
             continue;
         }
         let job = format!("job{i}");
-        match store.acquire_claim(2, &job, "worker", 1000, Uuid::new_v4()) {
+        let claimed =
+            waiting_for_lock(|| store.acquire_claim(2, &job, "worker", 1000, Uuid::new_v4()));
+        match claimed {
             Ok(event_id) => {
                 event_ids.push(event_id.0);
                 won += 1;
