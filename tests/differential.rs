@@ -1,6 +1,9 @@
 #[allow(clippy::cognitive_complexity)]
 mod oracle;
 
+use std::any::Any;
+use std::fmt::Debug;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -10,13 +13,15 @@ use oracle::{GraphState, VocabAction, WriteOp};
 use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::strategy::ValueTree;
-use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
+use proptest::test_runner::{Config, FailurePersistence, PersistedSeed, TestRunner};
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use rusqlite::{Connection, OpenFlags};
 
 const LEAN_MODEL: &str = include_str!("flygraph-core.lean");
 const LEAN_TRACE: &str = include_str!("flygraph-core-trace.lean");
 const LEAN_SEQUENCES: usize = 64;
+const SEED_DIR: &str = "proptest-regressions";
+const SEED_FILE: &str = "proptest-regressions/differential.txt";
 
 const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const EDGES: [&str; 3] = ["e1", "e2", "e3"];
@@ -25,6 +30,57 @@ const VOCAB_KINDS: [&str; 7] = ["task", "note", "tag", "node", "link", "lease", 
 const ROW_KINDS: [&str; 10] = [
     "node", "node", "node", "link", "link", "retired", "lease", "task", "note", "tag",
 ];
+
+#[derive(Clone, Debug)]
+struct SeedFile;
+
+fn saved_seeds() -> Vec<String> {
+    std::fs::read_to_string(SEED_FILE)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+impl FailurePersistence for SeedFile {
+    fn load_persisted_failures2(&self, _: Option<&'static str>) -> Vec<PersistedSeed> {
+        saved_seeds()
+            .iter()
+            .map(|line| line.parse().expect("every seed file line is a seed"))
+            .collect()
+    }
+
+    fn save_persisted_failure2(
+        &mut self,
+        _: Option<&'static str>,
+        seed: PersistedSeed,
+        _: &dyn Debug,
+    ) {
+        let seed = seed.to_string();
+        if saved_seeds().contains(&seed) {
+            return;
+        }
+        std::fs::create_dir_all(SEED_DIR).expect("create seed dir");
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(SEED_FILE)
+            .expect("open seed file");
+        writeln!(file, "{seed}").expect("save seed");
+    }
+
+    fn box_clone(&self) -> Box<dyn FailurePersistence> {
+        Box::new(SeedFile)
+    }
+
+    fn eq(&self, other: &dyn FailurePersistence) -> bool {
+        other.as_any().is::<SeedFile>()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Step {
@@ -754,9 +810,7 @@ fn lean_model_agrees_with_oracle() {
 prop_state_machine! {
     #![proptest_config(Config {
         cases: 256,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
-            "proptest-regressions/differential.txt",
-        ))),
+        failure_persistence: Some(Box::new(SeedFile)),
         ..Config::default()
     })]
 
@@ -767,9 +821,7 @@ prop_state_machine! {
 prop_state_machine! {
     #![proptest_config(Config {
         cases: 128,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
-            "proptest-regressions/differential.txt",
-        ))),
+        failure_persistence: Some(Box::new(SeedFile)),
         ..Config::default()
     })]
 
