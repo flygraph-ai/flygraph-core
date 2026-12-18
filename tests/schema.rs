@@ -242,7 +242,7 @@ fn store_file_is_stamped_and_in_wal_mode() {
         .expect("journal_mode");
     assert_eq!(mode, "wal");
     assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-    assert_eq!(scalar(&conn, "PRAGMA user_version"), 3);
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 4);
 }
 
 #[test]
@@ -252,14 +252,18 @@ fn open_rejects_files_it_did_not_stamp() {
     raw(&foreign)
         .execute_batch("CREATE TABLE t (x)")
         .expect("foreign schema");
+    let past = dir.0.join("past.db");
+    raw(&past)
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 3")
+        .expect("past stamp");
     let future = dir.0.join("future.db");
     raw(&future)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 4")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 5")
         .expect("future stamp");
     let junk = dir.0.join("junk.db");
     std::fs::write(&junk, [0x5A_u8; 4096]).expect("junk file");
     let missing = dir.0.join("no-such-dir").join("graph.db");
-    for path in [&foreign, &future, &junk, &missing] {
+    for path in [&foreign, &past, &future, &junk, &missing] {
         let error = GraphStore::open(path).expect_err("must not open");
         assert!(
             matches!(error, StoreError::Storage(_)),
@@ -318,7 +322,7 @@ fn concurrent_first_opens_create_one_store() {
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 1);
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM vocabulary"), 4);
         assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-        assert_eq!(scalar(&conn, "PRAGMA user_version"), 3);
+        assert_eq!(scalar(&conn, "PRAGMA user_version"), 4);
     }
 }
 

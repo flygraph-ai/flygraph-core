@@ -235,6 +235,327 @@ assert_eq!(twice.to_string(), "INVARIANT: claim already retired");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
+## One node, edge or lease
+
+`active_node` returns the active rows of one node, `active_edge` one active edge, and `active_lease` the lease on a node at a time. An id the store does not hold is not an error: the read returns nothing.
+
+```rust
+use flygraph_core::{GraphStore, Uuid};
+
+let mut store = GraphStore::open_in_memory()?;
+store.add_kind(1, "task")?;
+store.record_node(2, "a", "node", Some("alpha"))?;
+store.record_node(3, "a", "task", None)?;
+store.record_node(4, "b", "node", None)?;
+store.record_edge(5, "ab", "a", "b", "link")?;
+let claim = Uuid::new_v4();
+store.acquire_claim(6, "a", "alice", 60, claim)?;
+
+let rows = store.active_node("a")?;
+assert_eq!(rows.len(), 2);
+assert_eq!((rows[0].kind.as_str(), rows[0].value.as_deref()), ("task", None));
+assert_eq!((rows[1].kind.as_str(), rows[1].value.as_deref()), ("node", Some("alpha")));
+
+let edge = store.active_edge("ab")?.expect("an active edge");
+assert_eq!((edge.src_node_id.as_str(), edge.dst_node_id.as_str()), ("a", "b"));
+
+let lease = store.active_lease("a", 59)?.expect("a live lease");
+assert_eq!((lease.claim_id, lease.holder.as_str()), (claim, "alice"));
+assert_eq!(store.active_lease("a", 60)?, None);
+assert_eq!(store.active_lease("b", 59)?, None);
+
+assert!(store.active_node("ghost")?.is_empty());
+assert_eq!(store.active_edge("ghost")?, None);
+assert_eq!(store.active_lease("ghost", 59)?, None);
+
+store.record_node(7, "b", "retired", None)?;
+assert!(store.active_node("b")?.is_empty());
+assert_eq!(store.active_edge("ab")?, None);
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+## Nodes by kind
+
+`nodes_by_kinds` returns the active rows of every node that carries all the kinds in the first list and none of the kinds in the second, newest first. The limit counts nodes, not rows, so a node is never split, and `u32::MAX` means no limit. A kind the vocabulary does not hold is not an error: no node carries it.
+
+```rust
+use flygraph_core::{GraphStore, NodeRow};
+
+fn cells(rows: &[NodeRow]) -> Vec<(&str, &str)> {
+    rows.iter()
+        .map(|row| (row.node_id.as_str(), row.kind.as_str()))
+        .collect()
+}
+
+let mut store = GraphStore::open_in_memory()?;
+store.add_kind(1, "task")?;
+store.add_kind(1, "done")?;
+store.record_node(2, "a", "task", None)?;
+store.record_node(3, "b", "task", None)?;
+store.record_node(4, "a", "done", None)?;
+store.record_node(5, "c", "node", None)?;
+
+let tasks = store.nodes_by_kinds(&["task"], &[], u32::MAX)?;
+assert_eq!(cells(&tasks), [("a", "done"), ("b", "task"), ("a", "task")]);
+
+let open = store.nodes_by_kinds(&["task"], &["done"], u32::MAX)?;
+assert_eq!(cells(&open), [("b", "task")]);
+
+let newest = store.nodes_by_kinds(&["task"], &[], 1)?;
+assert_eq!(cells(&newest), [("a", "done"), ("a", "task")]);
+
+assert_eq!(store.nodes_by_kinds(&[], &[], u32::MAX)?, store.active_nodes()?);
+assert!(store.nodes_by_kinds(&[], &[], 0)?.is_empty());
+assert!(store.nodes_by_kinds(&["ghost"], &[], u32::MAX)?.is_empty());
+assert_eq!(store.nodes_by_kinds(&[], &["ghost"], u32::MAX)?.len(), 4);
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+## Unclaimed nodes
+
+`unclaimed_nodes` applies the same filter and leaves out every node that has a live lease at `as_of`. It returns the oldest node first, by the first time each node was recorded, so that recording a node again does not move it, and it keeps the rows of a node together. The limit counts nodes, and a retired node takes no place in it. A node it returns can be claimed at `as_of` or later, until another write claims or retires it.
+
+```rust
+use flygraph_core::{GraphStore, NodeRow, Uuid};
+
+fn cells(rows: &[NodeRow]) -> Vec<(&str, &str)> {
+    rows.iter()
+        .map(|row| (row.node_id.as_str(), row.kind.as_str()))
+        .collect()
+}
+
+let mut store = GraphStore::open_in_memory()?;
+store.add_kind(1, "task")?;
+store.record_node(2, "a", "task", None)?;
+store.record_node(3, "b", "task", None)?;
+store.record_node(4, "c", "task", None)?;
+store.record_node(5, "b", "node", None)?;
+store.record_node(6, "a", "task", Some("edited"))?;
+
+let newest_first = store.nodes_by_kinds(&["task"], &[], u32::MAX)?;
+assert_eq!(
+    cells(&newest_first),
+    [("a", "task"), ("b", "node"), ("c", "task"), ("b", "task")]
+);
+let oldest_first = store.unclaimed_nodes(&["task"], &[], 6, u32::MAX)?;
+assert_eq!(
+    cells(&oldest_first),
+    [("a", "task"), ("b", "node"), ("b", "task"), ("c", "task")]
+);
+
+let next = store.unclaimed_nodes(&["task"], &[], 6, 1)?;
+assert_eq!(cells(&next), [("a", "task")]);
+store.acquire_claim(7, &next[0].node_id, "alice", 60, Uuid::new_v4())?;
+
+let while_leased = store.unclaimed_nodes(&["task"], &[], 59, 1)?;
+assert_eq!(cells(&while_leased), [("b", "node"), ("b", "task")]);
+let after_expiry = store.unclaimed_nodes(&["task"], &[], 60, 1)?;
+assert_eq!(cells(&after_expiry), [("a", "task")]);
+
+store.record_node(8, "b", "retired", None)?;
+let skipping_retired = store.unclaimed_nodes(&["task"], &[], 59, 1)?;
+assert_eq!(cells(&skipping_retired), [("c", "task")]);
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+## Neighbours
+
+`edges_from` returns the active edges that leave a node and `edges_to` the active edges that arrive at it, newest first.
+
+```rust
+use flygraph_core::{EdgeRow, GraphStore};
+
+fn ids(edges: &[EdgeRow]) -> Vec<&str> {
+    edges.iter().map(|edge| edge.edge_id.as_str()).collect()
+}
+
+let mut store = GraphStore::open_in_memory()?;
+for node in ["a", "b", "c"] {
+    store.record_node(1, node, "node", None)?;
+}
+store.record_edge(2, "ab", "a", "b", "link")?;
+store.record_edge(3, "ac", "a", "c", "link")?;
+store.record_edge(4, "cb", "c", "b", "link")?;
+
+assert_eq!(ids(&store.edges_from("a")?), ["ac", "ab"]);
+assert_eq!(ids(&store.edges_to("b")?), ["cb", "ab"]);
+assert!(store.edges_to("a")?.is_empty());
+assert!(store.edges_from("ghost")?.is_empty());
+
+store.record_edge(5, "ab", "c", "b", "link")?;
+assert_eq!(ids(&store.edges_from("a")?), ["ac"]);
+assert_eq!(ids(&store.edges_from("c")?), ["ab", "cb"]);
+
+store.record_node(6, "c", "retired", None)?;
+assert!(store.edges_from("a")?.is_empty());
+assert!(store.edges_to("b")?.is_empty());
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+## History
+
+`node_history` returns every row ever written for a node, newest first, including the rows a later write replaced and the retirement. Each is a `Recorded` row: the row, the id of its event and the time of that event. `claim_history` returns every lease on a node and every tombstone the same way. A transfer writes its two rows in one event, and here the new lease comes before the tombstone of the old one.
+
+```rust
+use flygraph_core::{GraphStore, NodeRow, Recorded, Uuid};
+
+let mut store = GraphStore::open_in_memory()?;
+let draft = store.record_node(10, "job", "node", Some("draft"))?;
+let edited = store.record_node(20, "job", "node", Some("final"))?;
+let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+let acquired = store.acquire_claim(30, "job", "alice", 90, old)?;
+let transferred = store.transfer_claim(40, old, "bob", 120, new)?;
+let retired = store.record_node(50, "job", "retired", None)?;
+assert!(store.active_node("job")?.is_empty());
+
+let rows = store.node_history("job")?;
+assert_eq!(
+    rows[0],
+    Recorded {
+        event_id: retired,
+        recorded_at: 50,
+        row: NodeRow {
+            event_id: retired,
+            node_id: "job".into(),
+            kind: "retired".into(),
+            value: None,
+        },
+    }
+);
+let values: Vec<_> = rows
+    .iter()
+    .map(|recorded| (recorded.event_id, recorded.recorded_at, recorded.row.value.as_deref()))
+    .collect();
+assert_eq!(
+    values,
+    [(retired, 50, None), (edited, 20, Some("final")), (draft, 10, Some("draft"))]
+);
+
+let claims = store.claim_history("job")?;
+let leases: Vec<_> = claims
+    .iter()
+    .map(|recorded| {
+        let claim = &recorded.row;
+        (recorded.event_id, recorded.recorded_at, claim.claim_id, claim.kind.as_str())
+    })
+    .collect();
+assert_eq!(
+    leases,
+    [
+        (transferred, 40, new, "lease"),
+        (transferred, 40, old, "retired"),
+        (acquired, 30, old, "lease"),
+    ]
+);
+
+assert!(store.node_history("ghost")?.is_empty());
+assert!(store.claim_history("ghost")?.is_empty());
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+## Event log
+
+`events_after` returns the rows written after an event id, oldest first, each a `Change` with the time of its event. The limit counts events, and the rows of an event stay together. To read on, pass the id of the last event returned. Within a transfer the log lists the tombstone before the new lease, the reverse of `claim_history`.
+
+```rust
+use flygraph_core::{Change, EventId, GraphStore, KindRow, Uuid};
+
+let mut store = GraphStore::open_in_memory()?;
+let added = store.add_kind(10, "task")?;
+let recorded = store.record_node(20, "job", "task", None)?;
+let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+let acquired = store.acquire_claim(30, "job", "alice", 90, old)?;
+let transferred = store.transfer_claim(40, old, "bob", 120, new)?;
+
+let page = store.events_after(EventId(0), 2)?;
+assert_eq!(page.len(), 5);
+let seeds: Vec<_> = page[..4]
+    .iter()
+    .map(|seed| match &seed.row {
+        Change::Kind(row) => (seed.event_id, seed.recorded_at, row.kind.as_str()),
+        _ => unreachable!(),
+    })
+    .collect();
+assert_eq!(
+    seeds,
+    [
+        (EventId(1), 0, "retired"),
+        (EventId(1), 0, "node"),
+        (EventId(1), 0, "link"),
+        (EventId(1), 0, "lease"),
+    ]
+);
+assert_eq!((page[4].event_id, page[4].recorded_at), (added, 10));
+assert_eq!(
+    page[4].row,
+    Change::Kind(KindRow {
+        event_id: added,
+        kind: "task".into(),
+        version: 2,
+        retired: false,
+    })
+);
+
+let rest = store.events_after(page[4].event_id, u32::MAX)?;
+let written: Vec<_> = rest
+    .iter()
+    .map(|change| match &change.row {
+        Change::Kind(row) => (change.event_id, row.kind.as_str()),
+        Change::Node(row) => (change.event_id, row.node_id.as_str()),
+        Change::Edge(row) => (change.event_id, row.edge_id.as_str()),
+        Change::Claim(row) => (change.event_id, row.kind.as_str()),
+    })
+    .collect();
+assert_eq!(
+    written,
+    [
+        (recorded, "job"),
+        (acquired, "lease"),
+        (transferred, "retired"),
+        (transferred, "lease"),
+    ]
+);
+assert_eq!([page, rest].concat(), store.events_after(EventId(0), u32::MAX)?);
+assert!(store.events_after(transferred, u32::MAX)?.is_empty());
+
+let retired = store.retire_kind(50, "task")?;
+let tail = store.events_after(transferred, u32::MAX)?;
+assert_eq!(
+    tail[0].row,
+    Change::Kind(KindRow {
+        event_id: retired,
+        kind: "task".into(),
+        version: 3,
+        retired: true,
+    })
+);
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+## Reads at an earlier time
+
+`active_lease`, `unclaimed_nodes` and `active_claims` test the rows the store holds now against `as_of`. They do not show the store as it was at that time. At an `as_of` earlier than the time of the last event, a lease that was acquired later is reported when it expires after `as_of`.
+
+```rust
+use flygraph_core::{GraphStore, Uuid};
+
+let mut store = GraphStore::open_in_memory()?;
+store.record_node(10, "job", "node", None)?;
+store.acquire_claim(10, "job", "alice", 12, Uuid::new_v4())?;
+let later = Uuid::new_v4();
+store.acquire_claim(20, "job", "bob", 30, later)?;
+assert_eq!(store.last_recorded_at()?, 20);
+
+let at_15 = store.active_lease("job", 15)?.expect("the lease acquired at 20");
+assert_eq!((at_15.claim_id, at_15.holder.as_str()), (later, "bob"));
+assert!(store.unclaimed_nodes(&[], &[], 15, u32::MAX)?.is_empty());
+
+assert_eq!(store.active_claims(11)?.len(), 2);
+let at_11 = store.active_lease("job", 11)?.expect("the newest of the two");
+assert_eq!(at_11.claim_id, later);
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
 ## Errors
 
 Every failure is a `StoreError` whose message starts with the name of its kind. A failed write appends nothing.

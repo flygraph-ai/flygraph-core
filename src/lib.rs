@@ -2,4 +2,7 @@
 
 mod store;
 
-pub use store::{ClaimRow, EdgeRow, EventId, GraphStore, NodeRow, StoreError, Uuid, VocabState};
+pub use store::{
+    Change, ClaimRow, EdgeRow, EventId, GraphStore, KindRow, NodeRow, Recorded, StoreError, Uuid,
+    VocabState,
+};

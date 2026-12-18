@@ -42,6 +42,8 @@ CREATE TABLE claims (
 
 CREATE INDEX nodes_by_id ON nodes (node_id, kind, event_id);
 CREATE INDEX edges_by_id ON edges (edge_id, event_id);
+CREATE INDEX edges_by_src ON edges (src_node_id);
+CREATE INDEX edges_by_dst ON edges (dst_node_id);
 CREATE INDEX claims_by_node ON claims (node_id, kind, event_id);
 CREATE INDEX claims_by_event ON claims (event_id);
 CREATE INDEX vocabulary_by_event ON vocabulary (event_id, version);
@@ -164,4 +166,4 @@ INSERT INTO events (event_id, recorded_at) VALUES (1, 0);
 INSERT INTO vocabulary (kind, event_id, version) VALUES ('retired', 1, 1), ('node', 1, 1), ('link', 1, 1), ('lease', 1, 1);
 
 PRAGMA application_id = 0x464C5947;
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
