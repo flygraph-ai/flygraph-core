@@ -1,9 +1,8 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-const SOURCES: [&str; 3] = [
+const SOURCES: [&str; 2] = [
     include_str!("flygraph-core.lean"),
-    include_str!("flygraph-core-lemmas.lean"),
     include_str!("flygraph-core-trace.lean"),
 ];
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
