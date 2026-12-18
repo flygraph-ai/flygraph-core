@@ -87,7 +87,7 @@ assert_eq!(seed.to_string(), "INVARIANT: seed kind is permanently locked");
 
 ## Nodes
 
-A node carries one optional text value per kind, and the latest write for a kind wins. Reads return rows newest first. Recording the kind `retired` with no value retires the whole node for good.
+A node carries one optional text value per kind, and the latest write for a kind wins. `active_nodes` returns rows newest first. Recording the kind `retired` with no value retires the whole node for good.
 
 ```rust
 use flygraph_core::{GraphStore, NodeRow};
@@ -237,7 +237,7 @@ assert_eq!(twice.to_string(), "INVARIANT: claim already retired");
 
 ## One node, edge or lease
 
-`active_node` returns the active rows of one node, `active_edge` one active edge, and `active_lease` the lease on a node at a time. An id the store does not hold is not an error: the read returns nothing.
+`active_node` returns the active rows of one node, `active_edge` one active edge, and `active_lease` the lease on a node at a time. An id the store does not hold is not an error: the read returns nothing. Retiring a node does not end a lease on it.
 
 ```rust
 use flygraph_core::{GraphStore, Uuid};
@@ -271,12 +271,16 @@ assert_eq!(store.active_lease("ghost", 59)?, None);
 store.record_node(7, "b", "retired", None)?;
 assert!(store.active_node("b")?.is_empty());
 assert_eq!(store.active_edge("ab")?, None);
+
+store.record_node(8, "a", "retired", None)?;
+assert!(store.active_node("a")?.is_empty());
+assert_eq!(store.active_lease("a", 59)?.map(|lease| lease.claim_id), Some(claim));
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
 ## Nodes by kind
 
-`nodes_by_kinds` returns the active rows of every node that carries all the kinds in the first list and none of the kinds in the second, newest first. The limit counts nodes, not rows, so a node is never split, and `u32::MAX` means no limit. A kind the vocabulary does not hold is not an error: no node carries it.
+`nodes_by_kinds` returns the active rows of every node that carries all the kinds in the first list and none of the kinds in the second. The node written to most recently comes first, and the rows come in the order `active_nodes` gives them. The limit counts nodes, not rows, so a node is never split, and `u32::MAX` means no limit. A kind the vocabulary does not hold is not an error: no node carries it. A retired kind still matches the nodes that carry it.
 
 ```rust
 use flygraph_core::{GraphStore, NodeRow};
@@ -308,6 +312,10 @@ assert_eq!(store.nodes_by_kinds(&[], &[], u32::MAX)?, store.active_nodes()?);
 assert!(store.nodes_by_kinds(&[], &[], 0)?.is_empty());
 assert!(store.nodes_by_kinds(&["ghost"], &[], u32::MAX)?.is_empty());
 assert_eq!(store.nodes_by_kinds(&[], &["ghost"], u32::MAX)?.len(), 4);
+
+store.retire_kind(6, "done")?;
+let finished = store.nodes_by_kinds(&["done"], &[], u32::MAX)?;
+assert_eq!(cells(&finished), [("a", "done"), ("a", "task")]);
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -534,7 +542,7 @@ assert_eq!(
 
 ## Reads at an earlier time
 
-`active_lease`, `unclaimed_nodes` and `active_claims` test the rows the store holds now against `as_of`. They do not show the store as it was at that time. At an `as_of` earlier than the time of the last event, a lease that was acquired later is reported when it expires after `as_of`.
+`active_lease`, `unclaimed_nodes` and `active_claims` test the rows the store holds now against `as_of`. They do not show the store as it was at that time. At an `as_of` earlier than the time of the last event, a lease that was acquired later is reported when it expires after `as_of`. `claim_history` is the read that shows what was held and when.
 
 ```rust
 use flygraph_core::{GraphStore, Uuid};
@@ -553,6 +561,12 @@ assert!(store.unclaimed_nodes(&[], &[], 15, u32::MAX)?.is_empty());
 assert_eq!(store.active_claims(11)?.len(), 2);
 let at_11 = store.active_lease("job", 11)?.expect("the newest of the two");
 assert_eq!(at_11.claim_id, later);
+
+let first = store.claim_history("job")?.pop().expect("the first lease");
+assert_eq!(
+    (first.recorded_at, first.row.holder.as_str(), first.row.expires_at),
+    (10, "alice", 12)
+);
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
