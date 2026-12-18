@@ -9,15 +9,19 @@ pub type EdgeId = String;
 pub type ClaimId = String;
 pub type Kind = String;
 
-pub const K_RETIRED: &str = "retired";
-pub const K_NODE: &str = "node";
-pub const K_LINK: &str = "link";
-pub const K_LEASE: &str = "lease";
+pub const K_RETIRED: &str = "flygraph:retired";
+pub const K_LEASE: &str = "flygraph:lease";
 
-pub const SEED_KINDS: [&str; 4] = [K_RETIRED, K_NODE, K_LINK, K_LEASE];
+pub const SEED_KINDS: [&str; 2] = [K_RETIRED, K_LEASE];
 
 pub fn is_seed_kind(k: &str) -> bool {
     SEED_KINDS.contains(&k)
+}
+
+pub const RESERVED_PREFIX: &str = "flygraph:";
+
+pub fn is_reserved(k: &str) -> bool {
+    k.starts_with(RESERVED_PREFIX)
 }
 
 pub fn max_ts(a: Timestamp, b: Timestamp) -> Timestamp {
@@ -501,6 +505,11 @@ pub fn step(
     let ev = s.next_event(now);
     match op {
         WriteOp::AddKind { kind: k } => {
+            if is_reserved(&k) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: kind name is reserved".into(),
+                ));
+            }
             if s.kind_retired(&k) {
                 return Err(StoreError::InvariantViolation(
                     "INVARIANT: cannot re-add retired kind".into(),
@@ -768,6 +777,8 @@ mod tests {
     use super::*;
 
     const T0: Timestamp = 1_000;
+    const K_NODE: &str = "node";
+    const K_LINK: &str = "link";
 
     fn ok(s: &mut GraphState, now: Timestamp, op: WriteOp) -> EventId {
         s.apply(now, op).expect("expected Ok")
@@ -775,6 +786,22 @@ mod tests {
 
     fn err(s: &GraphState, now: Timestamp, op: WriteOp) -> StoreError {
         step(s, now, op).expect_err("expected Err")
+    }
+
+    fn add(k: &str) -> WriteOp {
+        WriteOp::AddKind { kind: k.into() }
+    }
+
+    fn retire(k: &str) -> WriteOp {
+        WriteOp::RetireKind { kind: k.into() }
+    }
+
+    fn with_kinds(list: &[&str]) -> GraphState {
+        let mut s = GraphState::init(T0);
+        for k in list {
+            ok(&mut s, T0, add(k));
+        }
+        s
     }
 
     fn node(nid: &str, k: &str, v: Option<&str>) -> WriteOp {
@@ -837,20 +864,42 @@ mod tests {
     }
 
     #[test]
-    fn init_seeds_event_one_and_four_kinds() {
+    fn init_seeds_event_one_and_exactly_two_kinds() {
         let s = GraphState::init(T0);
         assert_eq!(s.last_event_id(), 1);
         assert_eq!(s.last_recorded_at(), T0);
         assert_eq!(s.vocab_version(), 1);
+        assert_eq!(SEED_KINDS, ["flygraph:retired", "flygraph:lease"]);
         for k in SEED_KINDS {
             assert!(s.kind_exists(k), "missing seed {k}");
             assert!(!s.kind_retired(k), "seed {k} retired");
             assert!(s.kind_active(k));
+            assert!(is_reserved(k), "seed {k} not reserved");
         }
+        let seed = |k: &str| VocabRow {
+            event_id: 1,
+            kind: k.to_string(),
+            action: VocabAction::Add,
+            version: 1,
+        };
+        assert_eq!(
+            s.vocab,
+            vec![seed("flygraph:lease"), seed("flygraph:retired")]
+        );
         assert_eq!(
             s.active_vocabulary(),
-            vec!["lease", "link", "node", "retired"]
+            vec!["flygraph:lease", "flygraph:retired"]
         );
+        assert_eq!(
+            s.changes_at(1),
+            vec![
+                Change::Vocab(seed("flygraph:retired")),
+                Change::Vocab(seed("flygraph:lease")),
+            ]
+        );
+        for k in ["retired", "lease", "node", "link"] {
+            assert!(!s.kind_exists(k), "{k} is seeded");
+        }
         assert!(s.active_nodes().is_empty());
         assert!(s.active_edges().is_empty());
         assert!(s.active_claims(T0).is_empty());
@@ -928,21 +977,118 @@ mod tests {
                 e => panic!("{k}: {e:?}"),
             }
         }
-        match err(
-            &s,
-            T0,
-            WriteOp::RetireKind {
-                kind: "nope".into(),
-            },
-        ) {
-            StoreError::NotFound(m) => assert!(m.starts_with("NOT_FOUND:")),
+        for k in ["nope", "retired", "lease", "node", "link", "flygraph:x"] {
+            match err(&s, T0, retire(k)) {
+                StoreError::NotFound(m) => assert!(m.starts_with("NOT_FOUND:"), "{k}: {m}"),
+                e => panic!("{k}: {e:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_kind_names_are_refused_before_any_other_check() {
+        let mut s = GraphState::init(T0);
+        assert!(s.kind_exists("flygraph:retired"));
+        assert!(!s.kind_exists("flygraph:x"));
+        let reserved = StoreError::InvariantViolation("INVARIANT: kind name is reserved".into());
+        for k in [
+            "flygraph:",
+            "flygraph:x",
+            "flygraph:retired",
+            "flygraph:lease",
+        ] {
+            assert!(is_reserved(k), "{k}");
+            assert_eq!(s.apply(T0 + 1, add(k)), Err(reserved.clone()), "{k}");
+        }
+        assert_eq!(s, GraphState::init(T0));
+    }
+
+    #[test]
+    fn near_miss_kind_names_are_ordinary_kinds() {
+        let mut s = GraphState::init(T0);
+        let names = [
+            "flygraph",
+            "Flygraph:x",
+            "xflygraph:y",
+            "retired",
+            "lease",
+            "node",
+            "link",
+        ];
+        for (i, k) in names.iter().enumerate() {
+            assert!(!is_reserved(k), "{k}");
+            assert!(!is_seed_kind(k), "{k}");
+            ok(&mut s, T0, add(k));
+            assert!(s.kind_active(k), "{k}");
+            assert_eq!(s.vocab_version(), i as u64 + 2);
+        }
+        for k in names {
+            ok(&mut s, T0, retire(k));
+            assert!(!s.kind_active(k), "{k}");
+        }
+        assert_eq!(
+            s.active_vocabulary(),
+            vec!["flygraph:lease", "flygraph:retired"]
+        );
+    }
+
+    #[test]
+    fn bare_retired_is_an_ordinary_kind_and_only_the_seed_retires() {
+        let mut s = with_kinds(&["retired", K_LINK]);
+        ok(&mut s, T0, node("a", "retired", Some("x")));
+        ok(&mut s, T0, node("b", "retired", None));
+        assert!(!s.node_retired("a"));
+        assert!(s.node_active("a"));
+        assert_eq!(
+            cells(&s.active_nodes()),
+            vec![("b", "retired"), ("a", "retired")]
+        );
+        ok(&mut s, T0, edge("e1", "a", "b", "retired"));
+        ok(&mut s, T0, edge("e1", "b", "a", "retired"));
+        assert!(!s.edge_retired("e1"));
+        assert_eq!(
+            s.edge_by_id("e1").map(|e| (e.src_node_id, e.kind)),
+            Some(("b".into(), "retired".into()))
+        );
+        ok(&mut s, T0, edge("e1", "b", "a", K_LINK));
+        ok(&mut s, T0, edge("e1", "b", "a", K_RETIRED));
+        assert!(s.edge_retired("e1"));
+        assert!(s.active_edges().is_empty());
+        ok(&mut s, T0, node("a", K_LINK, None));
+        ok(&mut s, T0, node("a", K_RETIRED, None));
+        assert!(s.node_retired("a"));
+        assert_eq!(cells(&s.active_nodes()), vec![("b", "retired")]);
+        match err(&s, T0, node("a", "retired", None)) {
+            StoreError::InvariantViolation(m) => assert!(m.contains("permanently retired")),
             e => panic!("{e:?}"),
         }
     }
 
     #[test]
+    fn claim_rows_carry_the_seed_kinds_not_the_bare_words() {
+        let mut s = with_kinds(&["lease", "retired"]);
+        ok(&mut s, T0, node("n1", "lease", None));
+        ok(&mut s, T0, acquire("n1", "alice", T0 + 10, "c1"));
+        assert_eq!(s.claims[0].kind, "flygraph:lease");
+        assert_eq!(s.active_claims(T0).len(), 1);
+        ok(&mut s, T0, node("n1", "retired", None));
+        assert_eq!(s.active_claims(T0).len(), 1);
+        ok(
+            &mut s,
+            T0,
+            WriteOp::RetireClaim {
+                claim_id: "c1".into(),
+            },
+        );
+        assert_eq!(s.claims[0].kind, "flygraph:retired");
+        assert!(s.claim_retired("c1"));
+        assert!(s.active_claims(T0).is_empty());
+        assert!(s.node_active("n1"));
+    }
+
+    #[test]
     fn record_node_latest_wins_and_entity_wide_tombstone() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(
             &mut s,
@@ -967,7 +1113,7 @@ mod tests {
 
     #[test]
     fn node_retire_value_must_be_none() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         match err(&s, T0, node("n1", K_RETIRED, Some("x"))) {
             StoreError::InvariantViolation(m) => {
@@ -979,14 +1125,7 @@ mod tests {
 
     #[test]
     fn grandfathering_retired_kind_stays_on_old_rows() {
-        let mut s = GraphState::init(T0);
-        ok(
-            &mut s,
-            T0,
-            WriteOp::AddKind {
-                kind: "body".into(),
-            },
-        );
+        let mut s = with_kinds(&[K_NODE, "body"]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(&mut s, T0, node("n1", "body", Some("hello")));
         ok(
@@ -1013,7 +1152,7 @@ mod tests {
 
     #[test]
     fn edge_missing_vs_retired_endpoint_and_view_filter() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE, K_LINK]);
         ok(&mut s, T0, node("a", K_NODE, None));
         match err(&s, T0, edge("e1", "a", "missing", K_LINK)) {
             StoreError::NotFound(m) => assert!(m.contains("does not exist")),
@@ -1038,7 +1177,7 @@ mod tests {
 
     #[test]
     fn edge_retire_must_echo_latest_endpoints() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE, K_LINK]);
         ok(&mut s, T0, node("a", K_NODE, None));
         ok(&mut s, T0, node("b", K_NODE, None));
         ok(&mut s, T0, node("c", K_NODE, None));
@@ -1067,7 +1206,7 @@ mod tests {
 
     #[test]
     fn claim_mutex_and_acquire_after_expiry() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(&mut s, T0, acquire("n1", "alice", T0 + 50, "c1"));
         match err(&s, T0, acquire("n1", "bob", T0 + 80, "c2")) {
@@ -1087,7 +1226,7 @@ mod tests {
 
     #[test]
     fn retire_claim_expired_unretired_ok_then_invariant() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(&mut s, T0, acquire("n1", "alice", T0 + 10, "c1"));
         let eid = ok(
@@ -1097,7 +1236,7 @@ mod tests {
                 claim_id: "c1".into(),
             },
         );
-        assert_eq!(eid, 4);
+        assert_eq!(eid, 5);
         match err(
             &s,
             T0 + 100,
@@ -1122,7 +1261,7 @@ mod tests {
 
     #[test]
     fn transfer_one_event_id_two_claim_rows() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(&mut s, T0, acquire("n1", "alice", T0 + 100, "c1"));
         let before = s.last_event_id();
@@ -1157,7 +1296,7 @@ mod tests {
 
     #[test]
     fn transfer_expired_is_conflict_not_ok() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(&mut s, T0, acquire("n1", "alice", T0 + 10, "c1"));
         match err(
@@ -1179,7 +1318,7 @@ mod tests {
 
     #[test]
     fn transfer_rejects_reused_or_same_claim_id() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(&mut s, T0, acquire("n1", "alice", T0 + 100, "c1"));
         match err(
@@ -1201,12 +1340,12 @@ mod tests {
 
     #[test]
     fn clock_never_goes_backwards() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0 + 50, node("n1", K_NODE, None));
         assert_eq!(s.last_recorded_at(), T0 + 50);
         ok(&mut s, 0, node("n1", K_NODE, Some("x")));
         assert_eq!(s.last_recorded_at(), T0 + 50);
-        assert_eq!(s.last_event_id(), 3);
+        assert_eq!(s.last_event_id(), 4);
         assert!(s.events.windows(2).all(|w| w[0].event_id > w[1].event_id));
         assert!(
             s.events
@@ -1217,7 +1356,7 @@ mod tests {
 
     #[test]
     fn acquire_already_expired_rejected_and_unknown_node() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         match err(&s, T0, acquire("n1", "alice", T0 + 10, "c1")) {
             StoreError::NotFound(_) => {}
             e => panic!("{e:?}"),
@@ -1240,7 +1379,7 @@ mod tests {
 
     #[test]
     fn step_is_append_only_and_transfer_does_not_rewrite_tails() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(&mut s, T0, acquire("n1", "alice", T0 + 50, "c1"));
         let events_tail = s.events.clone();
@@ -1263,7 +1402,7 @@ mod tests {
 
     #[test]
     fn limit_counts_nodes_and_never_splits_one() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE, K_LINK]);
         ok(&mut s, T0, node("a", K_NODE, None));
         ok(&mut s, T0, node("b", K_NODE, None));
         ok(&mut s, T0, node("a", K_LINK, None));
@@ -1294,7 +1433,7 @@ mod tests {
 
     #[test]
     fn unclaimed_nodes_are_oldest_first_by_first_recording() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("a", K_NODE, None));
         ok(&mut s, T0, node("b", K_NODE, None));
         assert_eq!(
@@ -1309,8 +1448,8 @@ mod tests {
         ok(&mut s, T0, node("a", K_NODE, Some("updated")));
         let unclaimed = s.unclaimed_nodes(&[], &[], T0, 9);
         assert_eq!(cells(&unclaimed), vec![("a", "node"), ("b", "node")]);
-        assert_eq!(unclaimed[0].event_id, 5);
-        assert_eq!(unclaimed[1].event_id, 4);
+        assert_eq!(unclaimed[0].event_id, 6);
+        assert_eq!(unclaimed[1].event_id, 5);
         ok(&mut s, T0, node("b", K_NODE, Some("again")));
         assert_eq!(
             cells(&s.unclaimed_nodes(&[], &[], T0, 1)),
@@ -1320,7 +1459,7 @@ mod tests {
 
     #[test]
     fn unclaimed_nodes_skip_a_node_while_its_lease_is_live() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("a", K_NODE, None));
         ok(&mut s, T0, node("b", K_NODE, None));
         ok(&mut s, T0, acquire("a", "alice", T0 + 10, "c1"));
@@ -1342,7 +1481,7 @@ mod tests {
 
     #[test]
     fn retired_node_does_not_use_up_a_place_in_the_limit() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("a", K_NODE, None));
         ok(&mut s, T0, node("b", K_NODE, None));
         ok(&mut s, T0, node("a", K_RETIRED, None));
@@ -1358,7 +1497,7 @@ mod tests {
 
     #[test]
     fn transfer_rows_are_lease_first_in_history_and_tombstone_first_in_the_log() {
-        let mut s = GraphState::init(T0);
+        let mut s = with_kinds(&[K_NODE]);
         ok(&mut s, T0, node("n1", K_NODE, None));
         ok(&mut s, T0 + 1, acquire("n1", "alice", T0 + 100, "c1"));
         let eid = ok(&mut s, T0 + 2, transfer("c1", "bob", T0 + 200, "c2"));
@@ -1370,15 +1509,18 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                (T0 + 2, "c2", "lease"),
-                (T0 + 2, "c1", "retired"),
-                (T0 + 1, "c1", "lease"),
+                (T0 + 2, "c2", "flygraph:lease"),
+                (T0 + 2, "c1", "flygraph:retired"),
+                (T0 + 1, "c1", "flygraph:lease"),
             ]
         );
         let log = s.events_after(eid - 1, 9);
         assert_eq!(
             changed(&log),
-            vec![(T0 + 2, eid, "retired"), (T0 + 2, eid, "lease")]
+            vec![
+                (T0 + 2, eid, "flygraph:retired"),
+                (T0 + 2, eid, "flygraph:lease")
+            ]
         );
         assert!(s.claim_history("n2").is_empty());
     }
@@ -1386,21 +1528,22 @@ mod tests {
     #[test]
     fn events_after_limit_counts_events_not_rows() {
         let mut s = GraphState::init(T0);
-        ok(&mut s, T0 + 5, node("n1", K_NODE, None));
+        ok(&mut s, T0 + 5, add(K_NODE));
+        ok(&mut s, T0 + 7, node("n1", K_NODE, None));
         assert!(s.events_after(0, 0).is_empty());
         assert_eq!(
             changed(&s.events_after(0, 1)),
-            vec![
-                (T0, 1, "retired"),
-                (T0, 1, "node"),
-                (T0, 1, "link"),
-                (T0, 1, "lease"),
-            ]
+            vec![(T0, 1, "flygraph:retired"), (T0, 1, "flygraph:lease")]
         );
-        assert_eq!(s.events_after(0, 2).len(), 5);
-        assert_eq!(changed(&s.events_after(1, 9)), vec![(T0 + 5, 2, "node")]);
-        assert!(s.events_after(2, 9).is_empty());
+        assert_eq!(s.events_after(0, 2).len(), 3);
+        assert_eq!(
+            changed(&s.events_after(1, 9)),
+            vec![(T0 + 5, 2, "node"), (T0 + 7, 3, "node")]
+        );
+        assert_eq!(changed(&s.events_after(2, 9)), vec![(T0 + 7, 3, "node")]);
+        assert!(s.events_after(3, 9).is_empty());
         assert_eq!(s.recorded_at(2), T0 + 5);
+        assert_eq!(s.recorded_at(3), T0 + 7);
         assert_eq!(s.recorded_at(99), 0);
     }
 }

@@ -31,17 +31,48 @@ const LEAN_CASE_FILE: &str = "tests/proptest-regressions/lean.txt";
 const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const EDGES: [&str; 3] = ["e1", "e2", "e3"];
 const HOLDERS: [&str; 3] = ["alice", "bob", "carol"];
-const VOCAB_KINDS: [&str; 7] = ["task", "note", "tag", "node", "link", "lease", "retired"];
-const ROW_KINDS: [&str; 10] = [
-    "node", "node", "node", "link", "link", "retired", "lease", "task", "note", "tag",
+const USER_KINDS: [&str; 16] = [
+    "node",
+    "node",
+    "node",
+    "link",
+    "link",
+    "task",
+    "note",
+    "tag",
+    "lease",
+    "retired",
+    "flygraph",
+    "Flygraph:x",
+    "xflygraph:y",
+    "Flygraph:retired",
+    "FLYGRAPH:RETIRED",
+    "FLYGRAPH:LEASE",
 ];
+const TOMBSTONE: &str = "flygraph:retired";
+const LEASE: &str = "flygraph:lease";
+const RESERVED_KINDS: [&str; 4] = [TOMBSTONE, LEASE, "flygraph:x", "flygraph:"];
 const QUERIED_NODES: [&str; 6] = ["n1", "n2", "n3", "n4", "n5", "ghost"];
 const QUERIED_EDGES: [&str; 4] = ["e1", "e2", "e3", "ghost"];
-const REQUIRED_KINDS: [&str; 10] = [
-    "node", "node", "node", "link", "link", "lease", "task", "note", "tag", "ghost",
-];
-const EXCLUDED_KINDS: [&str; 9] = [
-    "node", "link", "link", "lease", "task", "note", "tag", "retired", "ghost",
+const QUERIED_KINDS: [&str; 18] = [
+    "node",
+    "link",
+    "task",
+    "note",
+    "tag",
+    "lease",
+    "retired",
+    "flygraph",
+    "Flygraph:x",
+    "xflygraph:y",
+    "Flygraph:retired",
+    "FLYGRAPH:RETIRED",
+    "FLYGRAPH:LEASE",
+    TOMBSTONE,
+    LEASE,
+    "flygraph:x",
+    "flygraph:",
+    "ghost",
 ];
 const LIMITS: [u32; 6] = [0, 1, 1, 2, 3, u32::MAX];
 
@@ -175,8 +206,29 @@ fn held_claim_id(graph: &GraphState) -> BoxedStrategy<String> {
     prop_oneof![4 => select(held), 1 => claim_id(graph)].boxed()
 }
 
-fn any_edge() -> impl Strategy<Value = WriteOp> {
-    (text(&EDGES), text(&NODES), text(&NODES), text(&ROW_KINDS)).prop_map(
+fn user_kinds(keep: impl Fn(&str) -> bool) -> Vec<String> {
+    let kept = USER_KINDS.iter().filter(|kind| keep(kind));
+    kept.map(|kind| kind.to_string()).collect()
+}
+
+fn active_user_kinds(graph: &GraphState) -> Vec<String> {
+    user_kinds(|kind| graph.kind_active(kind))
+}
+
+fn vocabulary_kind(preferred: Vec<String>) -> impl Strategy<Value = String> {
+    prop_oneof![4 => known_or(2, preferred, &USER_KINDS), 1 => text(&RESERVED_KINDS)]
+}
+
+fn row_kind(graph: &GraphState) -> impl Strategy<Value = String> + use<> {
+    prop_oneof![
+        20 => known_or(5, active_user_kinds(graph), &USER_KINDS),
+        2 => Just(TOMBSTONE.to_string()),
+        1 => text(&RESERVED_KINDS),
+    ]
+}
+
+fn any_edge(graph: &GraphState) -> impl Strategy<Value = WriteOp> + use<> {
+    (text(&EDGES), text(&NODES), text(&NODES), row_kind(graph)).prop_map(
         |(edge_id, src, dst, kind)| WriteOp::RecordEdge {
             edge_id,
             src,
@@ -189,15 +241,14 @@ fn any_edge() -> impl Strategy<Value = WriteOp> {
 fn live_edge(graph: &GraphState) -> BoxedStrategy<WriteOp> {
     let rows = graph.active_nodes();
     let live = distinct_ids(&rows.into_iter().map(|row| row.node_id).collect::<Vec<_>>());
-    let kinds = graph.active_vocabulary();
     if live.is_empty() {
-        return any_edge().boxed();
+        return any_edge(graph).boxed();
     }
     (
         text(&EDGES),
         select(live.clone()),
         select(live),
-        select(kinds),
+        row_kind(graph),
     )
         .prop_map(|(edge_id, src, dst, kind)| WriteOp::RecordEdge {
             edge_id,
@@ -210,46 +261,51 @@ fn live_edge(graph: &GraphState) -> BoxedStrategy<WriteOp> {
 
 fn edge_retirement(graph: &GraphState) -> BoxedStrategy<WriteOp> {
     if graph.edges.is_empty() {
-        return any_edge().boxed();
+        return any_edge(graph).boxed();
     }
     select(graph.edges.clone())
         .prop_map(|row| WriteOp::RecordEdge {
             edge_id: row.edge_id,
             src: row.src_node_id,
             dst: row.dst_node_id,
-            kind: oracle::K_RETIRED.to_string(),
+            kind: TOMBSTONE.to_string(),
         })
         .boxed()
 }
 
-fn vocabulary_ops() -> impl Strategy<Value = WriteOp> {
+fn vocabulary_ops(graph: &GraphState) -> impl Strategy<Value = WriteOp> + use<> {
+    let unused = user_kinds(|kind| !graph.kind_exists(kind));
+    let retired = user_kinds(|kind| graph.kind_retired(kind));
+    let used = user_kinds(|kind| graph.kind_exists(kind));
     prop_oneof![
-        2 => text(&VOCAB_KINDS).prop_map(|kind| WriteOp::AddKind { kind }),
-        1 => text(&VOCAB_KINDS).prop_map(|kind| WriteOp::RetireKind { kind }),
+        5 => vocabulary_kind(unused).prop_map(|kind| WriteOp::AddKind { kind }),
+        1 => vocabulary_kind(retired).prop_map(|kind| WriteOp::AddKind { kind }),
+        2 => vocabulary_kind(used).prop_map(|kind| WriteOp::RetireKind { kind }),
     ]
 }
 
 fn graph_ops(graph: &GraphState) -> impl Strategy<Value = WriteOp> + use<> {
     let value = proptest::option::of(text(&["x", "y"]));
-    let node = (text(&NODES), text(&ROW_KINDS), value).prop_map(|(node_id, kind, value)| {
+    let node = (text(&NODES), row_kind(graph), value).prop_map(|(node_id, kind, value)| {
         WriteOp::RecordNode {
             node_id,
             kind,
             value,
         }
     });
-    prop_oneof![
-        6 => node,
-        2 => any_edge(),
+    let edge = prop_oneof![
+        2 => any_edge(graph),
         3 => live_edge(graph),
         1 => edge_retirement(graph)
-    ]
+    ];
+    let edges = if graph.nodes.is_empty() { 1 } else { 6 };
+    prop_oneof![6 => node, edges => edge]
 }
 
 fn claim_ops(graph: &GraphState) -> impl Strategy<Value = WriteOp> + use<> {
     let ttl = -1i64..=12;
     let claimed = graph.claims.iter().map(|c| c.node_id.clone()).collect();
-    let node = prop_oneof![text(&NODES), known_or(claimed, &NODES)];
+    let node = prop_oneof![text(&NODES), known_or(2, claimed, &NODES)];
     let acquire = (node, text(&HOLDERS), ttl.clone(), claim_id(graph)).prop_map(
         |(node_id, holder, expires_at, claim_id)| WriteOp::AcquireClaim {
             node_id,
@@ -270,11 +326,15 @@ fn claim_ops(graph: &GraphState) -> impl Strategy<Value = WriteOp> + use<> {
     prop_oneof![4 => acquire, 1 => retire, 2 => transfer]
 }
 
-fn known_or(known: Vec<String>, pool: &'static [&'static str]) -> BoxedStrategy<String> {
+fn known_or(
+    weight: u32,
+    known: Vec<String>,
+    pool: &'static [&'static str],
+) -> BoxedStrategy<String> {
     if known.is_empty() {
         return text(pool).boxed();
     }
-    prop_oneof![2 => select(known), 1 => text(pool)].boxed()
+    prop_oneof![weight => select(known), 1 => text(pool)].boxed()
 }
 
 fn queries(graph: &GraphState) -> impl Strategy<Value = Query> + use<> {
@@ -286,16 +346,19 @@ fn queries(graph: &GraphState) -> impl Strategy<Value = Query> + use<> {
         .flat_map(|e| [e.src_node_id.clone(), e.dst_node_id.clone()])
         .collect();
     let node = prop_oneof![
-        known_or(claimed, &QUERIED_NODES),
-        known_or(endpoints, &QUERIED_NODES)
+        known_or(2, claimed, &QUERIED_NODES),
+        known_or(2, endpoints, &QUERIED_NODES)
     ];
-    let kinds = |pool| proptest::collection::vec(text(pool), 0..=2);
+    let carried: Vec<String> = graph.active_nodes().into_iter().map(|n| n.kind).collect();
+    let kinds = |weight| {
+        proptest::collection::vec(known_or(weight, carried.clone(), &QUERIED_KINDS), 0..=2)
+    };
     let after = prop_oneof![1 => Just(0i64), 4 => 0..=graph.last_event_id() + 1];
     (
         node,
-        known_or(linked, &QUERIED_EDGES),
-        kinds(&REQUIRED_KINDS),
-        kinds(&EXCLUDED_KINDS),
+        known_or(2, linked, &QUERIED_EDGES),
+        kinds(2),
+        kinds(1),
         select(&LIMITS[..]),
         after,
     )
@@ -323,7 +386,14 @@ impl ReferenceStateMachine for Model {
 
     fn transitions(model: &Model) -> BoxedStrategy<Step> {
         let graph = &model.graph;
-        let op = prop_oneof![4 => vocabulary_ops(), 12 => graph_ops(graph), 9 => claim_ops(graph)];
+        let warm = !active_user_kinds(graph).is_empty();
+        let vocabulary = if warm { 2 } else { 60 };
+        let claims = if graph.nodes.is_empty() { 1 } else { 9 };
+        let op = prop_oneof![
+            vocabulary => vocabulary_ops(graph),
+            12 => graph_ops(graph),
+            claims => claim_ops(graph)
+        ];
         let reopen = proptest::bool::weighted(0.15);
         (reopen, -3i64..=5, op, -6i64..=14, queries(graph))
             .prop_map(|(reopen, dt, op, probe, query)| Step {
@@ -516,7 +586,7 @@ fn check_claims_as_of(store: &GraphStore, graph: &GraphState, as_of: i64) {
     assert!(
         claims
             .iter()
-            .all(|c| c.kind == "lease" && c.expires_at > as_of)
+            .all(|c| c.kind == LEASE && c.expires_at > as_of)
     );
     assert!(distinct(claims.iter().map(|c| c.claim_id).collect()));
     if as_of >= graph.last_recorded_at() {
@@ -528,14 +598,14 @@ fn check_claims_as_of(store: &GraphStore, graph: &GraphState, as_of: i64) {
 }
 
 fn check_graph(nodes: &[NodeRow], edges: &[EdgeRow]) {
-    assert!(nodes.iter().all(|n| n.kind != "retired"));
+    assert!(nodes.iter().all(|n| n.kind != TOMBSTONE));
     assert!(distinct(
         nodes.iter().map(|n| (&n.node_id, &n.kind)).collect()
     ));
     assert!(distinct(edges.iter().map(|e| &e.edge_id).collect()));
     let live = |id: &String| nodes.iter().any(|n| &n.node_id == id);
     for edge in edges {
-        assert_ne!(edge.kind, "retired");
+        assert_ne!(edge.kind, TOMBSTONE);
         assert!(
             live(&edge.src_node_id) && live(&edge.dst_node_id),
             "dangling {edge:?}"

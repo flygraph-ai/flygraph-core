@@ -292,7 +292,7 @@ fn payload(c: &Connection, eid: i64, op: &WriteOp) -> rusqlite::Result<()> {
             expires_at,
             claim_id,
         } => {
-            c.prepare_cached("INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, ?3, ?4, 'lease', ?5)")?
+            c.prepare_cached("INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, ?3, ?4, 'flygraph:lease', ?5)")?
                 .execute(params![eid, claim_id, node_id, holder, expires_at])?;
         }
         WriteOp::RetireClaim { claim_id } => {
@@ -307,7 +307,7 @@ fn payload(c: &Connection, eid: i64, op: &WriteOp) -> rusqlite::Result<()> {
             tombstone(c, eid, old_claim_id)?;
             c.prepare_cached(
                 "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
-                 (SELECT node_id FROM claims WHERE claim_id = ?3 AND kind = 'lease'), ?4, 'lease', ?5)",
+                 (SELECT node_id FROM claims WHERE claim_id = ?3 AND kind = 'flygraph:lease'), ?4, 'flygraph:lease', ?5)",
             )?
             .execute(params![eid, new_claim_id, old_claim_id, new_holder, new_expires_at])?;
         }
@@ -318,9 +318,9 @@ fn payload(c: &Connection, eid: i64, op: &WriteOp) -> rusqlite::Result<()> {
 fn tombstone(c: &Connection, eid: i64, cid: &str) -> rusqlite::Result<()> {
     c.prepare_cached(
         "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
-         (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'lease'), \
-         (SELECT holder FROM claims WHERE claim_id = ?2 AND kind = 'lease'), 'retired', \
-         (SELECT expires_at FROM claims WHERE claim_id = ?2 AND kind = 'lease'))",
+         (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), \
+         (SELECT holder FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), 'flygraph:retired', \
+         (SELECT expires_at FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'))",
     )?
     .execute(params![eid, cid])?;
     Ok(())
@@ -531,9 +531,19 @@ fn pools(weird: bool, rng: &mut Rng) -> Pools {
         let nn = rng.range(2, 6) as usize;
         let ne = rng.range(1, 5) as usize;
         let nk = rng.range(0, 4) as usize;
+        let nr = rng.range(0, 6) as usize;
         let nc = rng.range(2, 8) as usize;
-        let mut kinds = sv(&["retired", "node", "link", "lease"]);
+        let mut kinds = sv(&[oracle::K_RETIRED, "node", "link", oracle::K_LEASE]);
         kinds.extend(sv(&["task", "bug", "owns", "ghost"]).into_iter().take(nk));
+        let near = sv(&[
+            "retired",
+            "flygraph:x",
+            "lease",
+            "Flygraph:x",
+            "flygraph:",
+            "flygraph",
+        ]);
+        kinds.extend(near.into_iter().take(nr));
         Pools {
             nodes: (0..nn).map(|i| format!("n{i}")).collect(),
             edges: (0..ne).map(|i| format!("e{i}")).collect(),
@@ -555,6 +565,17 @@ fn pools(weird: bool, rng: &mut Rng) -> Pools {
             ]),
             edges: sv(&["", "e", "E", "1", "1e0", "e\0", "retired", "\u{1F600}"]),
             kinds: sv(&[
+                oracle::K_RETIRED,
+                oracle::K_LEASE,
+                "flygraph:",
+                "flygraph:x",
+                "flygraph:retired\0",
+                "flygraph:\0",
+                "flygraph\0:x",
+                "flygraph",
+                "Flygraph:x",
+                "FLYGRAPH:retired",
+                " flygraph:x",
                 "retired",
                 "node",
                 "link",
@@ -651,7 +672,7 @@ fn gen_op(
         },
         14..=35 => {
             let kind = if rng.chance(7) {
-                "retired".to_string()
+                oracle::K_RETIRED.to_string()
             } else {
                 rng.pick(&p.kinds).clone()
             };
@@ -664,7 +685,7 @@ fn gen_op(
         36..=55 => {
             let edge_id = rng.pick(&p.edges).clone();
             let kind = if rng.chance(15) {
-                "retired".to_string()
+                oracle::K_RETIRED.to_string()
             } else {
                 rng.pick(&p.kinds).clone()
             };
@@ -760,6 +781,21 @@ fn run_seed(
             st.mismatches
                 .push(format!("seed {seed} seq {seq}: INIT mismatch\n{d}"));
             continue;
+        }
+        if rng.chance(80) {
+            let warm = ["node", "link"].map(|k| WriteOp::AddKind { kind: k.into() });
+            let probs: Vec<String> = warm
+                .iter()
+                .filter_map(|op| step_both(&c, &mut s, t0, op, &mut st))
+                .collect();
+            if !probs.is_empty() {
+                st.mismatch_count += 1;
+                st.mismatches.push(format!(
+                    "seed {seed} seq {seq}: WARM-UP mismatch\n{}",
+                    probs.join("\n")
+                ));
+                continue;
+            }
         }
         for i in 0..len {
             let last = s.last_recorded_at();
@@ -866,7 +902,7 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "active_edges keeps tombstone",
-            "   AND e.kind <> 'retired'\n",
+            "   AND e.kind <> 'flygraph:retired'\n",
             "\n",
         ),
         (
@@ -881,7 +917,7 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "active_nodes ignores retirement",
-            "   AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = n.node_id AND kind = 'retired')\n ORDER BY n.event_id DESC;",
+            "   AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = n.node_id AND kind = 'flygraph:retired')\n ORDER BY n.event_id DESC;",
             " ORDER BY n.event_id DESC;",
         ),
         (
@@ -891,13 +927,43 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "edge retire mismatch only src",
-            "WHERE NEW.kind = 'retired' AND (NEW.src_node_id, NEW.dst_node_id)\n         <> (SELECT src_node_id, dst_node_id FROM edges",
-            "WHERE NEW.kind = 'retired' AND (NEW.src_node_id, NEW.src_node_id)\n         <> (SELECT src_node_id, src_node_id FROM edges",
+            "WHERE NEW.kind = 'flygraph:retired' AND (NEW.src_node_id, NEW.dst_node_id)\n         <> (SELECT src_node_id, dst_node_id FROM edges",
+            "WHERE NEW.kind = 'flygraph:retired' AND (NEW.src_node_id, NEW.src_node_id)\n         <> (SELECT src_node_id, src_node_id FROM edges",
         ),
         (
             "lease conflict check dropped",
             "  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE EXISTS (SELECT 1 FROM active_claims WHERE node_id = NEW.node_id\n",
             "  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE 0 AND EXISTS (SELECT 1 FROM active_claims WHERE node_id = NEW.node_id\n",
+        ),
+        (
+            "reserved rule dropped",
+            "  SELECT RAISE(ABORT, 'INVARIANT: kind name is reserved') WHERE substr(NEW.kind, 1, 9) = 'flygraph:';\n",
+            "",
+        ),
+        (
+            "reserved rule after the exists rule",
+            "  SELECT RAISE(ABORT, 'INVARIANT: kind name is reserved') WHERE substr(NEW.kind, 1, 9) = 'flygraph:';\n  SELECT RAISE(ABORT, 'INVARIANT: cannot re-add retired kind') WHERE EXISTS (SELECT 1 FROM vocabulary_retirements WHERE kind = NEW.kind);\n  SELECT RAISE(ABORT, 'INVARIANT: kind already exists') WHERE EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind);\n",
+            "  SELECT RAISE(ABORT, 'INVARIANT: cannot re-add retired kind') WHERE EXISTS (SELECT 1 FROM vocabulary_retirements WHERE kind = NEW.kind);\n  SELECT RAISE(ABORT, 'INVARIANT: kind already exists') WHERE EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind);\n  SELECT RAISE(ABORT, 'INVARIANT: kind name is reserved') WHERE substr(NEW.kind, 1, 9) = 'flygraph:';\n",
+        ),
+        (
+            "reserved prefix matched without case",
+            "WHERE substr(NEW.kind, 1, 9) = 'flygraph:';",
+            "WHERE NEW.kind LIKE 'flygraph:%';",
+        ),
+        (
+            "reserved prefix without the colon",
+            "WHERE substr(NEW.kind, 1, 9) = 'flygraph:';",
+            "WHERE substr(NEW.kind, 1, 8) = 'flygraph';",
+        ),
+        (
+            "seed lock by prefix",
+            "WHERE NEW.kind = 'flygraph:retired' OR NEW.kind = 'flygraph:lease';",
+            "WHERE substr(NEW.kind, 1, 9) = 'flygraph:';",
+        ),
+        (
+            "node tombstone is the bare word",
+            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'flygraph:retired');\n  SELECT RAISE(ABORT, 'INVARIANT: node retirement value must be None')",
+            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'retired');\n  SELECT RAISE(ABORT, 'INVARIANT: node retirement value must be None')",
         ),
         (
             "re-add retired kind wording order",
@@ -906,13 +972,13 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "node retired check on edge uses src only",
-            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.src_node_id AND kind = 'retired') OR EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.dst_node_id AND kind = 'retired');",
-            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.src_node_id AND kind = 'retired');",
+            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.src_node_id AND kind = 'flygraph:retired') OR EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.dst_node_id AND kind = 'flygraph:retired');",
+            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.src_node_id AND kind = 'flygraph:retired');",
         ),
         (
             "events clock guard dropped + no clamp irrelevant: active_edges endpoint dst only",
-            "AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = e.src_node_id AND kind = 'retired') AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = e.dst_node_id AND kind = 'retired')",
-            "AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = e.dst_node_id AND kind = 'retired')",
+            "AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = e.src_node_id AND kind = 'flygraph:retired') AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = e.dst_node_id AND kind = 'flygraph:retired')",
+            "AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = e.dst_node_id AND kind = 'flygraph:retired')",
         ),
     ]
 }
@@ -981,12 +1047,20 @@ fn hand(schema: &str) -> Stats {
                 c!(Rel(0), rk("task")),
                 c!(Rel(0), ak("task")),
                 c!(Rel(0), rk("nope")),
-                c!(Rel(0), rk("retired")),
+                c!(Rel(0), rk("flygraph:retired")),
                 c!(Rel(0), rk("node")),
                 c!(Rel(0), rk("link")),
-                c!(Rel(0), rk("lease")),
+                c!(Rel(0), rk("flygraph:lease")),
+                c!(Rel(0), ak("flygraph:retired")),
+                c!(Rel(0), ak("flygraph:lease")),
+                c!(Rel(0), rk("retired")),
                 c!(Rel(0), ak("retired")),
                 c!(Rel(0), ak("lease")),
+                c!(Rel(0), ak("node")),
+                c!(Rel(0), rk("retired")),
+                c!(Rel(0), rk("lease")),
+                c!(Rel(0), rk("node")),
+                c!(Rel(0), ak("retired")),
                 c!(Rel(0), ak("")),
                 c!(Rel(0), rk("")),
                 c!(Rel(0), ak("")),
@@ -995,69 +1069,140 @@ fn hand(schema: &str) -> Stats {
             ],
         ),
         (
+            "reserved names, near misses and the bare words",
+            vec![
+                c!(Rel(0), ak("flygraph:")),
+                c!(Rel(0), ak("flygraph:x")),
+                c!(Rel(0), ak("flygraph:retired")),
+                c!(Rel(0), ak("flygraph:lease")),
+                c!(Rel(0), ak("flygraph:retired\0")),
+                c!(Rel(0), ak("flygraph:\0")),
+                c!(Rel(0), ak("flygraph:\u{e9}")),
+                c!(Rel(0), rk("flygraph:")),
+                c!(Rel(0), rk("flygraph:x")),
+                c!(Rel(0), rk("flygraph:retired")),
+                c!(Rel(0), rk("flygraph:lease")),
+                c!(Rel(0), rk("flygraph:retired\0")),
+                c!(Rel(0), ak("flygraph")),
+                c!(Rel(0), ak("Flygraph:x")),
+                c!(Rel(0), ak("FLYGRAPH:x")),
+                c!(Rel(0), ak("xflygraph:y")),
+                c!(Rel(0), ak(" flygraph:x")),
+                c!(Rel(0), ak("flygraph\0:x")),
+                c!(Rel(0), ak("flygrap")),
+                c!(Rel(0), ak("\u{e9}flygraph:")),
+                c!(Rel(0), ak("flygraph")),
+                c!(Rel(0), rk("Flygraph:x")),
+                c!(Rel(0), ak("Flygraph:x")),
+                c!(Rel(0), rk("Flygraph:x")),
+                c!(Rel(0), n("a", "flygraph:x", None)),
+                c!(Rel(0), n("a", "flygraph:", None)),
+                c!(Rel(0), n("a", "Flygraph:x", None)),
+                c!(Rel(0), n("a", "flygraph:lease", Some("v"))),
+                c!(Rel(0), n("a", "flygraph", Some("v"))),
+                c!(Rel(0), e("e", "a", "a", "flygraph:lease")),
+                c!(Rel(0), e("e", "a", "a", "flygraph:x")),
+                c!(Rel(0), n("a", "retired", None)),
+                c!(Rel(0), ak("retired")),
+                c!(Rel(0), ak("lease")),
+                c!(Rel(0), n("a", "retired", Some("v"))),
+                c!(Rel(0), n("a", "retired", None)),
+                c!(Rel(0), n("a", "flygraph", None)),
+                c!(Rel(0), n("b", "lease", None)),
+                c!(Rel(0), e("f", "a", "b", "flygraph:retired")),
+                c!(Rel(0), e("f", "a", "b", "retired")),
+                c!(Rel(0), e("f", "b", "a", "retired")),
+                c!(Rel(0), e("f", "a", "b", "flygraph:retired")),
+                c!(Rel(0), e("f", "b", "a", "flygraph:retired")),
+                c!(Rel(0), e("f", "b", "a", "retired")),
+                c!(Rel(0), e("e", "a", "a", "retired")),
+                ct!(Rel(0), |t| acq("a", "al", t + 5, "c1")),
+                ct!(Rel(0), |t| tr("c1", "bo", t + 6, "c2")),
+                c!(Rel(0), ret("c2")),
+                c!(Rel(0), rk("retired")),
+                c!(Rel(0), n("b", "retired", None)),
+                c!(Rel(0), n("a", "flygraph:retired", Some("x"))),
+                c!(Rel(0), n("a", "flygraph:retired", None)),
+                c!(Rel(0), n("a", "lease", None)),
+                c!(Rel(0), e("e", "a", "a", "lease")),
+                ct!(Rel(0), |t| acq("a", "al", t + 5, "c3")),
+                ct!(Rel(0), |t| acq("b", "al", t + 5, "c3")),
+                c!(Rel(0), n("b", "flygraph:retired", None)),
+                c!(Rel(0), ret("c3")),
+            ],
+        ),
+        (
             "node kinds, grandfathering, retire",
             vec![
+                c!(Rel(0), n("a", "node", None)),
+                c!(Rel(0), ak("node")),
+                c!(Rel(0), ak("link")),
                 c!(Rel(0), n("a", "ghost", None)),
                 c!(Rel(0), ak("task")),
                 c!(Rel(1), n("a", "task", Some("1"))),
                 c!(Rel(1), n("a", "node", None)),
-                c!(Rel(1), n("a", "lease", Some("x"))),
+                c!(Rel(1), n("a", "flygraph:lease", Some("x"))),
                 c!(Rel(1), n("a", "link", Some(""))),
                 c!(Rel(2), rk("task")),
                 c!(Rel(2), n("a", "task", Some("2"))),
                 c!(Rel(2), n("a", "node", Some("v2"))),
-                c!(Rel(2), n("a", "retired", Some("why"))),
-                c!(Rel(2), n("a", "retired", None)),
-                c!(Rel(2), n("a", "retired", None)),
+                c!(Rel(2), n("a", "flygraph:retired", Some("why"))),
+                c!(Rel(2), n("a", "flygraph:retired", None)),
+                c!(Rel(2), n("a", "flygraph:retired", None)),
                 c!(Rel(2), n("a", "node", None)),
-                c!(Rel(2), n("a", "retired", Some("x"))),
+                c!(Rel(2), n("a", "flygraph:retired", Some("x"))),
                 c!(Rel(2), n("a", "ghost", None)),
-                c!(Rel(2), n("brandnew", "retired", None)),
+                c!(Rel(2), n("brandnew", "flygraph:retired", None)),
                 c!(Rel(2), n("brandnew", "node", None)),
-                c!(Rel(2), n("b2", "retired", Some("v"))),
+                c!(Rel(2), n("b2", "flygraph:retired", Some("v"))),
                 c!(Rel(2), n("", "node", None)),
-                c!(Rel(2), n("", "retired", None)),
+                c!(Rel(2), n("", "flygraph:retired", None)),
             ],
         ),
         (
             "edges: rerecord, retire, endpoints, dangling",
             vec![
                 c!(Rel(0), e("e", "a", "b", "link")),
+                c!(Rel(0), ak("node")),
+                c!(Rel(0), ak("link")),
+                c!(Rel(0), e("e", "a", "b", "link")),
                 c!(Rel(0), n("a", "node", None)),
                 c!(Rel(0), e("e", "a", "b", "link")),
                 c!(Rel(0), e("e", "b", "a", "link")),
                 c!(Rel(0), n("b", "node", None)),
-                c!(Rel(0), e("e", "a", "b", "retired")),
+                c!(Rel(0), e("e", "a", "b", "flygraph:retired")),
                 c!(Rel(0), e("e", "a", "b", "ghost")),
                 c!(Rel(0), e("e", "a", "b", "link")),
                 c!(Rel(0), e("e", "b", "a", "node")),
-                c!(Rel(0), e("e", "a", "b", "retired")),
-                c!(Rel(0), e("e", "b", "b", "retired")),
-                c!(Rel(0), e("e", "a", "a", "retired")),
-                c!(Rel(0), e("e2", "a", "a", "lease")),
+                c!(Rel(0), e("e", "a", "b", "flygraph:retired")),
+                c!(Rel(0), e("e", "b", "b", "flygraph:retired")),
+                c!(Rel(0), e("e", "a", "a", "flygraph:retired")),
+                c!(Rel(0), e("e2", "a", "a", "flygraph:lease")),
                 c!(Rel(0), e("e3", "b", "a", "link")),
-                c!(Rel(0), e("e", "b", "a", "retired")),
+                c!(Rel(0), e("e", "b", "a", "flygraph:retired")),
                 c!(Rel(0), e("e", "b", "a", "link")),
-                c!(Rel(0), e("e", "b", "a", "retired")),
-                c!(Rel(0), e("e", "zz", "a", "retired")),
+                c!(Rel(0), e("e", "b", "a", "flygraph:retired")),
+                c!(Rel(0), e("e", "zz", "a", "flygraph:retired")),
                 c!(Rel(0), n("c", "node", None)),
                 c!(Rel(0), e("e4", "c", "a", "link")),
-                c!(Rel(0), n("a", "retired", None)),
-                c!(Rel(0), e("e3", "b", "a", "retired")),
+                c!(Rel(0), n("a", "flygraph:retired", None)),
+                c!(Rel(0), e("e3", "b", "a", "flygraph:retired")),
                 c!(Rel(0), e("e3", "b", "c", "link")),
-                c!(Rel(0), e("e3", "b", "c", "retired")),
-                c!(Rel(0), e("e2", "a", "a", "retired")),
+                c!(Rel(0), e("e3", "b", "c", "flygraph:retired")),
+                c!(Rel(0), e("e2", "a", "a", "flygraph:retired")),
                 c!(Rel(0), e("e9", "zz", "a", "link")),
                 c!(Rel(0), e("e9", "a", "zz", "link")),
                 c!(Rel(0), e("e9", "zz", "a", "ghost")),
-                c!(Rel(0), e("e4", "c", "a", "retired")),
+                c!(Rel(0), e("e4", "c", "a", "flygraph:retired")),
                 c!(Rel(0), e("e4", "c", "c", "link")),
-                c!(Rel(0), e("e4", "c", "c", "retired")),
+                c!(Rel(0), e("e4", "c", "c", "flygraph:retired")),
             ],
         ),
         (
             "edge kind retired after use; vocabulary retire while rows live",
             vec![
+                c!(Rel(0), ak("node")),
+                c!(Rel(0), ak("link")),
                 c!(Rel(0), ak("owns")),
                 c!(Rel(0), n("a", "node", None)),
                 c!(Rel(0), n("b", "owns", Some("x"))),
@@ -1068,12 +1213,13 @@ fn hand(schema: &str) -> Stats {
                 c!(Rel(0), e("f", "a", "b", "owns")),
                 c!(Rel(0), n("b", "owns", Some("y"))),
                 c!(Rel(0), n("b", "node", None)),
-                c!(Rel(0), e("e", "b", "a", "retired")),
+                c!(Rel(0), e("e", "b", "a", "flygraph:retired")),
             ],
         ),
         (
             "claims: boundaries",
             vec![
+                c!(Rel(0), ak("node")),
                 ct!(Rel(0), |t| acq("a", "al", t + 10, "c1")),
                 c!(Rel(0), n("a", "node", None)),
                 ct!(Rel(0), |t| acq("a", "al", t, "c1")),
@@ -1111,9 +1257,10 @@ fn hand(schema: &str) -> Stats {
         (
             "claims on retired node; transfer after node retired",
             vec![
+                c!(Rel(0), ak("node")),
                 c!(Rel(0), n("a", "node", None)),
                 ct!(Rel(0), |t| acq("a", "al", t + 100, "c1")),
-                c!(Rel(0), n("a", "retired", None)),
+                c!(Rel(0), n("a", "flygraph:retired", None)),
                 ct!(Rel(0), |t| tr("c1", "bo", t + 200, "c2")),
                 ct!(Rel(0), |t| tr("c1", "bo", t - 5, "c1")),
                 ct!(Rel(0), |t| acq("a", "bo", t + 200, "c2")),
@@ -1127,6 +1274,7 @@ fn hand(schema: &str) -> Stats {
         (
             "retired lease id reuse; lease expired then retired; two nodes",
             vec![
+                c!(Rel(0), ak("node")),
                 c!(Rel(0), n("a", "node", None)),
                 c!(Rel(0), n("b", "node", None)),
                 ct!(Rel(0), |t| acq("a", "al", t + 2, "c1")),
@@ -1148,6 +1296,7 @@ fn hand(schema: &str) -> Stats {
         (
             "clock: backward clamped, extremes",
             vec![
+                c!(Rel(-100), ak("node")),
                 c!(Rel(-100), n("a", "node", None)),
                 c!(Abs(0), n("a", "node", Some("1"))),
                 c!(Abs(i64::MIN), n("a", "node", Some("2"))),
@@ -1163,7 +1312,7 @@ fn hand(schema: &str) -> Stats {
                 c!(Abs(M), acq("a", "al", M, "c5")),
                 c!(Abs(M), ret("c3")),
                 c!(Abs(0), acq("a", "al", M, "c5")),
-                c!(Abs(0), n("a", "retired", None)),
+                c!(Abs(0), n("a", "flygraph:retired", None)),
                 c!(Abs(0), ak("late")),
                 c!(Rel(0), acq("a", "al", i64::MIN, "c6")),
             ],
@@ -1171,6 +1320,8 @@ fn hand(schema: &str) -> Stats {
         (
             "same id across namespaces and weird strings",
             vec![
+                c!(Rel(0), ak("node")),
+                c!(Rel(0), ak("link")),
                 c!(Rel(0), n("x", "node", None)),
                 c!(Rel(0), e("x", "x", "x", "link")),
                 ct!(Rel(0), |t| acq("x", "x", t + 5, "x")),
@@ -1180,16 +1331,16 @@ fn hand(schema: &str) -> Stats {
                 c!(Rel(0), rk("x")),
                 ct!(Rel(0), |t| tr("x", "x", t + 6, "X")),
                 c!(Rel(0), n("a\0b", "node", None)),
-                c!(Rel(0), n("a", "retired", None)),
+                c!(Rel(0), n("a", "flygraph:retired", None)),
                 c!(Rel(0), n("a\0b", "node", Some("s"))),
                 c!(Rel(0), e("q", "a\0b", "x", "link")),
-                c!(Rel(0), n("a\0", "retired", None)),
-                c!(Rel(0), e("q", "a\0b", "x", "retired")),
+                c!(Rel(0), n("a\0", "flygraph:retired", None)),
+                c!(Rel(0), e("q", "a\0b", "x", "flygraph:retired")),
                 c!(Rel(0), n("1", "node", None)),
-                c!(Rel(0), n("1.0", "retired", None)),
+                c!(Rel(0), n("1.0", "flygraph:retired", None)),
                 c!(Rel(0), n("01", "node", None)),
                 c!(Rel(0), e("1", "1", "01", "link")),
-                c!(Rel(0), e("1.0", "1", "01", "retired")),
+                c!(Rel(0), e("1.0", "1", "01", "flygraph:retired")),
                 c!(Rel(0), e("1", "1", "1.0", "link")),
                 ct!(Rel(0), |t| acq("1", "h", t + 5, "1")),
                 ct!(Rel(0), |t| acq("01", "h", t + 5, "1.0")),
@@ -1202,6 +1353,12 @@ fn hand(schema: &str) -> Stats {
                 c!(Rel(0), ak("retired\0")),
                 c!(Rel(0), n("1", "retired\0", Some("v"))),
                 c!(Rel(0), e("1", "1", "01", "retired\0")),
+                c!(Rel(0), ak("flygraph:retired\0")),
+                c!(Rel(0), n("1", "flygraph:retired\0", None)),
+                c!(Rel(0), e("1", "1", "01", "flygraph:retired\0")),
+                c!(Rel(0), ak("retired")),
+                c!(Rel(0), n("1", "retired", Some("not a tombstone either"))),
+                c!(Rel(0), e("1", "01", "1", "retired")),
                 c!(Rel(0), n("01", "node", Some("still"))),
             ],
         ),

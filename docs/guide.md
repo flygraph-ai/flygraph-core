@@ -4,7 +4,7 @@ An append-only, event-sourced graph in one SQLite file. Every behaviour below is
 
 ## Open a store
 
-A new store holds Event 1 at time 0 and the four seed kinds.
+A new store holds Event 1 at time 0 and the two seed kinds, the library's own words under the prefix `flygraph:`.
 
 ```rust
 use flygraph_core::{GraphStore, VocabState};
@@ -15,29 +15,39 @@ assert_eq!(
     store.vocabulary()?,
     VocabState {
         version: 1,
-        kinds: vec!["lease".into(), "link".into(), "node".into(), "retired".into()],
+        kinds: vec!["flygraph:lease".into(), "flygraph:retired".into()],
     }
 );
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
-`open` creates the file when it is missing and re-opens it unchanged when it exists.
+`open` creates the file when it is missing and re-opens a store it wrote with every row as it was. A file that is not a store is refused and left as it is.
 
 ```rust
-use flygraph_core::{GraphStore, Uuid};
+use flygraph_core::{EventId, GraphStore, StoreError, Uuid};
 
 let dir = std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4()));
 std::fs::create_dir_all(&dir).expect("temp dir");
 let path = dir.join("graph.db");
 
 let mut store = GraphStore::open(&path)?;
+store.add_kind(10, "node")?;
 store.record_node(10, "a", "node", Some("alpha"))?;
+let written = store.events_after(EventId(0), u32::MAX)?;
 drop(store);
 
 let store = GraphStore::open(&path)?;
+assert_eq!(store.events_after(EventId(0), u32::MAX)?, written);
+assert_eq!(store.vocabulary()?.kinds, ["node", "flygraph:lease", "flygraph:retired"]);
 assert_eq!(store.active_nodes()?.len(), 1);
 assert_eq!(store.last_recorded_at()?, 10);
 drop(store);
+
+let notes = dir.join("notes.txt");
+std::fs::write(&notes, "not a store").expect("write notes");
+let refused = GraphStore::open(&notes).unwrap_err();
+assert!(matches!(refused, StoreError::Storage(_)));
+assert_eq!(std::fs::read_to_string(&notes).expect("read notes"), "not a store");
 std::fs::remove_dir_all(&dir).expect("clean up");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
@@ -50,17 +60,17 @@ Every write takes the current time and returns the id of the event it appended. 
 use flygraph_core::{EventId, GraphStore};
 
 let mut store = GraphStore::open_in_memory()?;
-assert_eq!(store.record_node(100, "a", "node", None)?, EventId(2));
+assert_eq!(store.add_kind(100, "node")?, EventId(2));
 assert_eq!(store.last_recorded_at()?, 100);
 
-assert_eq!(store.record_node(40, "b", "node", None)?, EventId(3));
+assert_eq!(store.record_node(40, "a", "node", None)?, EventId(3));
 assert_eq!(store.last_recorded_at()?, 100);
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
 ## Vocabulary
 
-A kind must be in the vocabulary before a node or edge can use it. Adding or retiring a kind raises the version by one. A retired kind cannot come back, and the seed kinds cannot be retired.
+A kind must be in the vocabulary before a node or edge can use it, and a new store has only the seed kinds. Adding or retiring a kind raises the version by one. A kind is added once, and a retired kind cannot come back.
 
 ```rust
 use flygraph_core::GraphStore;
@@ -71,28 +81,69 @@ assert_eq!(unknown.to_string(), "INVARIANT: kind unknown or retired");
 
 store.add_kind(2, "task")?;
 assert_eq!(store.vocabulary()?.version, 2);
-assert_eq!(store.vocabulary()?.kinds, ["task", "lease", "link", "node", "retired"]);
+assert_eq!(store.vocabulary()?.kinds, ["task", "flygraph:lease", "flygraph:retired"]);
 store.record_node(3, "a", "task", None)?;
+let twice = store.add_kind(3, "task").unwrap_err();
+assert_eq!(twice.to_string(), "INVARIANT: kind already exists");
 
 store.retire_kind(4, "task")?;
 assert_eq!(store.vocabulary()?.version, 3);
-assert_eq!(store.vocabulary()?.kinds, ["lease", "link", "node", "retired"]);
+assert_eq!(store.vocabulary()?.kinds, ["flygraph:lease", "flygraph:retired"]);
 
 let again = store.add_kind(5, "task").unwrap_err();
 assert_eq!(again.to_string(), "INVARIANT: cannot re-add retired kind");
-let seed = store.retire_kind(6, "node").unwrap_err();
-assert_eq!(seed.to_string(), "INVARIANT: seed kind is permanently locked");
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+## Reserved names
+
+Every name that starts with `flygraph:` belongs to the library. A new store holds two of them, `flygraph:retired` and `flygraph:lease`; neither can be retired, and no name with the prefix can be added. The prefix is matched exactly, so `flygraph` and `Flygraph:x` are ordinary names. So is the bare word `retired`: a row of that kind can carry a value and retires nothing.
+
+```rust
+use flygraph_core::{GraphStore, StoreError};
+
+let mut store = GraphStore::open_in_memory()?;
+assert_eq!(store.vocabulary()?.kinds, ["flygraph:lease", "flygraph:retired"]);
+
+for name in ["flygraph:anything", "flygraph:", "flygraph:retired"] {
+    let reserved = store.add_kind(1, name).unwrap_err();
+    assert_eq!(
+        reserved,
+        StoreError::InvariantViolation("INVARIANT: kind name is reserved".into())
+    );
+}
+for seed in ["flygraph:retired", "flygraph:lease"] {
+    let locked = store.retire_kind(1, seed).unwrap_err();
+    assert_eq!(locked.to_string(), "INVARIANT: seed kind is permanently locked");
+}
+let unknown = store.retire_kind(1, "flygraph:anything").unwrap_err();
+assert_eq!(unknown.to_string(), "NOT_FOUND: unknown kind");
+assert_eq!(store.vocabulary()?.version, 1);
+
+for name in ["flygraph", "Flygraph:x", "retired"] {
+    store.add_kind(2, name)?;
+}
+assert_eq!(
+    store.vocabulary()?.kinds,
+    ["retired", "Flygraph:x", "flygraph", "flygraph:lease", "flygraph:retired"]
+);
+
+store.record_node(3, "a", "retired", Some("still here"))?;
+assert_eq!(store.active_node("a")?.len(), 1);
+store.record_node(4, "a", "flygraph:retired", None)?;
+assert!(store.active_node("a")?.is_empty());
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
 ## Nodes
 
-A node carries one optional text value per kind, and the latest write for a kind wins. `active_nodes` returns rows newest first. Recording the kind `retired` with no value retires the whole node for good.
+A node carries one optional text value per kind, and the latest write for a kind wins. `active_nodes` returns rows newest first. Recording the kind `flygraph:retired` with no value retires the whole node for good.
 
 ```rust
 use flygraph_core::{GraphStore, NodeRow};
 
 let mut store = GraphStore::open_in_memory()?;
+store.add_kind(1, "node")?;
 store.add_kind(1, "task")?;
 store.record_node(2, "a", "node", Some("first"))?;
 let task = store.record_node(3, "a", "task", None)?;
@@ -116,9 +167,9 @@ assert_eq!(
     ]
 );
 
-let valued = store.record_node(5, "a", "retired", Some("bye")).unwrap_err();
+let valued = store.record_node(5, "a", "flygraph:retired", Some("bye")).unwrap_err();
 assert_eq!(valued.to_string(), "INVARIANT: node retirement value must be None");
-store.record_node(5, "a", "retired", None)?;
+store.record_node(5, "a", "flygraph:retired", None)?;
 assert!(store.active_nodes()?.is_empty());
 
 let gone = store.record_node(6, "a", "node", None).unwrap_err();
@@ -128,12 +179,14 @@ assert_eq!(gone.to_string(), "INVARIANT: node is permanently retired");
 
 ## Edges
 
-An edge joins two existing nodes. Retiring it means recording the kind `retired` with the same two endpoints. An edge whose endpoint has been retired is no longer active.
+An edge joins two existing nodes. Retiring it means recording the kind `flygraph:retired` with the same two endpoints. An edge whose endpoint has been retired is no longer active.
 
 ```rust
 use flygraph_core::{EdgeRow, GraphStore};
 
 let mut store = GraphStore::open_in_memory()?;
+store.add_kind(1, "node")?;
+store.add_kind(1, "link")?;
 for node in ["a", "b", "c"] {
     store.record_node(1, node, "node", None)?;
 }
@@ -162,12 +215,12 @@ assert_eq!(
 let dangling = store.record_edge(3, "ax", "a", "x", "link").unwrap_err();
 assert_eq!(dangling.to_string(), "NOT_FOUND: edge endpoint node does not exist");
 
-let reversed = store.record_edge(4, "ab", "b", "a", "retired").unwrap_err();
+let reversed = store.record_edge(4, "ab", "b", "a", "flygraph:retired").unwrap_err();
 assert_eq!(reversed.to_string(), "INVARIANT: edge retirement endpoints mismatch");
-store.record_edge(4, "ab", "a", "b", "retired")?;
+store.record_edge(4, "ab", "a", "b", "flygraph:retired")?;
 assert_eq!(store.active_edges()?.len(), 1);
 
-store.record_node(5, "c", "retired", None)?;
+store.record_node(5, "c", "flygraph:retired", None)?;
 assert!(store.active_edges()?.is_empty());
 # Ok::<(), flygraph_core::StoreError>(())
 ```
@@ -180,6 +233,7 @@ A claim is a lease on a node that the caller names with a fresh `Uuid`. A node h
 use flygraph_core::{ClaimRow, GraphStore, StoreError, Uuid};
 
 let mut store = GraphStore::open_in_memory()?;
+store.add_kind(100, "node")?;
 store.record_node(100, "job", "node", None)?;
 
 let first = Uuid::new_v4();
@@ -197,7 +251,7 @@ assert_eq!(
         claim_id: first,
         node_id: "job".into(),
         holder: "alice".into(),
-        kind: "lease".into(),
+        kind: "flygraph:lease".into(),
         expires_at: 160,
     }]
 );
@@ -212,6 +266,7 @@ Once a lease has expired the node can be claimed again. `transfer_claim` replace
 use flygraph_core::{GraphStore, Uuid};
 
 let mut store = GraphStore::open_in_memory()?;
+store.add_kind(100, "node")?;
 store.record_node(100, "job", "node", None)?;
 store.acquire_claim(100, "job", "alice", 160, Uuid::new_v4())?;
 
@@ -243,7 +298,9 @@ assert_eq!(twice.to_string(), "INVARIANT: claim already retired");
 use flygraph_core::{GraphStore, Uuid};
 
 let mut store = GraphStore::open_in_memory()?;
-store.add_kind(1, "task")?;
+for kind in ["node", "link", "task"] {
+    store.add_kind(1, kind)?;
+}
 store.record_node(2, "a", "node", Some("alpha"))?;
 store.record_node(3, "a", "task", None)?;
 store.record_node(4, "b", "node", None)?;
@@ -268,11 +325,11 @@ assert!(store.active_node("ghost")?.is_empty());
 assert_eq!(store.active_edge("ghost")?, None);
 assert_eq!(store.active_lease("ghost", 59)?, None);
 
-store.record_node(7, "b", "retired", None)?;
+store.record_node(7, "b", "flygraph:retired", None)?;
 assert!(store.active_node("b")?.is_empty());
 assert_eq!(store.active_edge("ab")?, None);
 
-store.record_node(8, "a", "retired", None)?;
+store.record_node(8, "a", "flygraph:retired", None)?;
 assert!(store.active_node("a")?.is_empty());
 assert_eq!(store.active_lease("a", 59)?.map(|lease| lease.claim_id), Some(claim));
 # Ok::<(), flygraph_core::StoreError>(())
@@ -292,8 +349,9 @@ fn cells(rows: &[NodeRow]) -> Vec<(&str, &str)> {
 }
 
 let mut store = GraphStore::open_in_memory()?;
-store.add_kind(1, "task")?;
-store.add_kind(1, "done")?;
+for kind in ["node", "task", "done"] {
+    store.add_kind(1, kind)?;
+}
 store.record_node(2, "a", "task", None)?;
 store.record_node(3, "b", "task", None)?;
 store.record_node(4, "a", "done", None)?;
@@ -333,6 +391,7 @@ fn cells(rows: &[NodeRow]) -> Vec<(&str, &str)> {
 }
 
 let mut store = GraphStore::open_in_memory()?;
+store.add_kind(1, "node")?;
 store.add_kind(1, "task")?;
 store.record_node(2, "a", "task", None)?;
 store.record_node(3, "b", "task", None)?;
@@ -360,7 +419,7 @@ assert_eq!(cells(&while_leased), [("b", "node"), ("b", "task")]);
 let after_expiry = store.unclaimed_nodes(&["task"], &[], 60, 1)?;
 assert_eq!(cells(&after_expiry), [("a", "task")]);
 
-store.record_node(8, "b", "retired", None)?;
+store.record_node(8, "b", "flygraph:retired", None)?;
 let skipping_retired = store.unclaimed_nodes(&["task"], &[], 59, 1)?;
 assert_eq!(cells(&skipping_retired), [("c", "task")]);
 # Ok::<(), flygraph_core::StoreError>(())
@@ -378,6 +437,8 @@ fn ids(edges: &[EdgeRow]) -> Vec<&str> {
 }
 
 let mut store = GraphStore::open_in_memory()?;
+store.add_kind(1, "node")?;
+store.add_kind(1, "link")?;
 for node in ["a", "b", "c"] {
     store.record_node(1, node, "node", None)?;
 }
@@ -394,7 +455,7 @@ store.record_edge(5, "ab", "c", "b", "link")?;
 assert_eq!(ids(&store.edges_from("a")?), ["ac"]);
 assert_eq!(ids(&store.edges_from("c")?), ["ab", "cb"]);
 
-store.record_node(6, "c", "retired", None)?;
+store.record_node(6, "c", "flygraph:retired", None)?;
 assert!(store.edges_from("a")?.is_empty());
 assert!(store.edges_to("b")?.is_empty());
 # Ok::<(), flygraph_core::StoreError>(())
@@ -408,12 +469,13 @@ assert!(store.edges_to("b")?.is_empty());
 use flygraph_core::{GraphStore, NodeRow, Recorded, Uuid};
 
 let mut store = GraphStore::open_in_memory()?;
+store.add_kind(10, "node")?;
 let draft = store.record_node(10, "job", "node", Some("draft"))?;
 let edited = store.record_node(20, "job", "node", Some("final"))?;
 let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
 let acquired = store.acquire_claim(30, "job", "alice", 90, old)?;
 let transferred = store.transfer_claim(40, old, "bob", 120, new)?;
-let retired = store.record_node(50, "job", "retired", None)?;
+let retired = store.record_node(50, "job", "flygraph:retired", None)?;
 assert!(store.active_node("job")?.is_empty());
 
 let rows = store.node_history("job")?;
@@ -425,7 +487,7 @@ assert_eq!(
         row: NodeRow {
             event_id: retired,
             node_id: "job".into(),
-            kind: "retired".into(),
+            kind: "flygraph:retired".into(),
             value: None,
         },
     }
@@ -450,9 +512,9 @@ let leases: Vec<_> = claims
 assert_eq!(
     leases,
     [
-        (transferred, 40, new, "lease"),
-        (transferred, 40, old, "retired"),
-        (acquired, 30, old, "lease"),
+        (transferred, 40, new, "flygraph:lease"),
+        (transferred, 40, old, "flygraph:retired"),
+        (acquired, 30, old, "flygraph:lease"),
     ]
 );
 
@@ -476,8 +538,8 @@ let acquired = store.acquire_claim(30, "job", "alice", 90, old)?;
 let transferred = store.transfer_claim(40, old, "bob", 120, new)?;
 
 let page = store.events_after(EventId(0), 2)?;
-assert_eq!(page.len(), 5);
-let seeds: Vec<_> = page[..4]
+assert_eq!(page.len(), 3);
+let seeds: Vec<_> = page[..2]
     .iter()
     .map(|seed| match &seed.row {
         Change::Kind(row) => (seed.event_id, seed.recorded_at, row.kind.as_str()),
@@ -486,16 +548,11 @@ let seeds: Vec<_> = page[..4]
     .collect();
 assert_eq!(
     seeds,
-    [
-        (EventId(1), 0, "retired"),
-        (EventId(1), 0, "node"),
-        (EventId(1), 0, "link"),
-        (EventId(1), 0, "lease"),
-    ]
+    [(EventId(1), 0, "flygraph:retired"), (EventId(1), 0, "flygraph:lease")]
 );
-assert_eq!((page[4].event_id, page[4].recorded_at), (added, 10));
+assert_eq!((page[2].event_id, page[2].recorded_at), (added, 10));
 assert_eq!(
-    page[4].row,
+    page[2].row,
     Change::Kind(KindRow {
         event_id: added,
         kind: "task".into(),
@@ -504,7 +561,7 @@ assert_eq!(
     })
 );
 
-let rest = store.events_after(page[4].event_id, u32::MAX)?;
+let rest = store.events_after(page[2].event_id, u32::MAX)?;
 let written: Vec<_> = rest
     .iter()
     .map(|change| match &change.row {
@@ -518,9 +575,9 @@ assert_eq!(
     written,
     [
         (recorded, "job"),
-        (acquired, "lease"),
-        (transferred, "retired"),
-        (transferred, "lease"),
+        (acquired, "flygraph:lease"),
+        (transferred, "flygraph:retired"),
+        (transferred, "flygraph:lease"),
     ]
 );
 assert_eq!([page, rest].concat(), store.events_after(EventId(0), u32::MAX)?);
@@ -548,6 +605,7 @@ assert_eq!(
 use flygraph_core::{GraphStore, Uuid};
 
 let mut store = GraphStore::open_in_memory()?;
+store.add_kind(10, "node")?;
 store.record_node(10, "job", "node", None)?;
 store.acquire_claim(10, "job", "alice", 12, Uuid::new_v4())?;
 let later = Uuid::new_v4();
@@ -579,10 +637,10 @@ use flygraph_core::{GraphStore, StoreError, Uuid};
 
 let mut store = GraphStore::open_in_memory()?;
 
-let invariant = store.add_kind(1, "node").unwrap_err();
+let invariant = store.add_kind(1, "flygraph:mine").unwrap_err();
 assert_eq!(
     invariant,
-    StoreError::InvariantViolation("INVARIANT: kind already exists".into())
+    StoreError::InvariantViolation("INVARIANT: kind name is reserved".into())
 );
 
 let not_found = store.retire_claim(1, Uuid::new_v4()).unwrap_err();

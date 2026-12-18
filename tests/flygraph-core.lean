@@ -10,15 +10,18 @@ abbrev Kind      := String
 def maxTs (a b : Timestamp) : Timestamp :=
   if a ≤ b then b else a
 
-def kRetired : Kind := "retired"
-def kNode    : Kind := "node"
-def kLink    : Kind := "link"
-def kLease   : Kind := "lease"
+def kRetired : Kind := "flygraph:retired"
+def kLease   : Kind := "flygraph:lease"
 
-def seedKinds : List Kind := [kRetired, kNode, kLink, kLease]
+def seedKinds : List Kind := [kRetired, kLease]
 
 def isSeedKind (k : Kind) : Bool :=
   seedKinds.contains k
+
+def reservedPrefix : String := "flygraph:"
+
+def isReserved (k : Kind) : Bool :=
+  reservedPrefix.toList.isPrefixOf k.toList
 
 inductive StoreError where
   | invariantViolation (msg : String)
@@ -264,7 +267,9 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
   match op with
 
   | .addKind k =>
-    if s.kindRetired k then
+    if isReserved k then
+      .error (.invariantViolation "INVARIANT: kind name is reserved")
+    else if s.kindRetired k then
       .error (.invariantViolation "INVARIANT: cannot re-add retired kind")
     else if s.kindExists k then
       .error (.invariantViolation "INVARIANT: kind already exists")
@@ -497,7 +502,7 @@ theorem init_wellFormed (t0 : Timestamp) : WellFormed (GraphState.init t0) := by
   · constructor
     · intro k hk
       simp [GraphState.init, GraphState.kindExists, GraphState.kindRetired, seedKinds] at hk ⊢
-      rcases hk with rfl | rfl | rfl | rfl <;> decide
+      rcases hk with rfl | rfl <;> decide
     · simp [GraphState.init, GraphState.vocabVersion, seedKinds]
   · simp [VocabIntegrity, GraphState.init]
   · intro t _ c1 c2 hc1
@@ -528,6 +533,7 @@ theorem step_preserves_wellFormed
 
   | addKind k =>
     dsimp only at hstep
+    split at hstep; · contradiction
     split at hstep; · contradiction
     split at hstep; · contradiction
     simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
@@ -845,6 +851,7 @@ theorem vocab_version_addKind (s s' : GraphState) (now : Timestamp) (k : Kind) (
   dsimp only at h
   split at h; · contradiction
   split at h; · contradiction
+  split at h; · contradiction
   simp only [Except.ok.injEq, Prod.mk.injEq] at h
   rcases h with ⟨rfl, rfl⟩
   simp [GraphState.vocabVersion, nextEvent]
@@ -933,6 +940,7 @@ theorem step_preserves_latestRows
 
   | addKind k =>
     dsimp only at hstep
+    split at hstep; · contradiction
     split at hstep; · contradiction
     split at hstep; · contradiction
     simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
@@ -1864,7 +1872,7 @@ theorem init_noDuplicateRows (t0 : Timestamp) : NoDuplicateRows (GraphState.init
     | node r => simp [GraphState.hasChange, GraphState.init] at hc
     | edge r => simp [GraphState.hasChange, GraphState.init] at hc
     | claim r => simp [GraphState.hasChange, GraphState.init] at hc
-  · simp [GraphState.init, seedKinds, kRetired, kNode, kLink, kLease]
+  · simp [GraphState.init, seedKinds, kRetired, kLease]
   · simp [GraphState.init]
   · simp [GraphState.init]
   · simp [GraphState.init]
@@ -2350,5 +2358,735 @@ theorem edgeById_exact (s : GraphState) (eid : EdgeId) (r : EdgeRow) :
 theorem edgeById_eq_none_iff (s : GraphState) (eid : EdgeId) :
     s.edgeById eid = none ↔ ∀ r ∈ s.activeEdges, r.edgeId ≠ eid := by
   simp [GraphState.edgeById]
+
+theorem isSeedKind_iff (k : Kind) : isSeedKind k = true ↔ k = kRetired ∨ k = kLease := by
+  simp [isSeedKind, seedKinds]
+
+theorem isReserved_iff (k : Kind) :
+    isReserved k = true ↔ ∃ rest : String, k = reservedPrefix ++ rest := by
+  simp only [isReserved, List.isPrefixOf_iff_prefix]
+  constructor
+  · intro ⟨t, ht⟩
+    refine ⟨String.ofList t, String.toList_inj.mp ?_⟩
+    rw [String.toList_append, String.toList_ofList, ht]
+  · intro ⟨rest, h⟩
+    exact ⟨rest.toList, by rw [h, String.toList_append]⟩
+
+theorem seedKinds_reserved (k : Kind) (h : isSeedKind k = true) : isReserved k = true := by
+  rcases (isSeedKind_iff k).mp h with rfl | rfl <;> decide
+
+theorem not_reserved_not_seed (k : Kind) (h : isReserved k = false) :
+    isSeedKind k = false ∧ k ≠ kRetired ∧ k ≠ kLease := by
+  have hs : isSeedKind k = false := by
+    cases hk : isSeedKind k with
+    | false => rfl
+    | true =>
+      rw [seedKinds_reserved k hk] at h
+      contradiction
+  refine ⟨hs, ?_, ?_⟩ <;>
+    · intro heq
+      rw [(isSeedKind_iff k).mpr (by simp [heq])] at hs
+      contradiction
+
+theorem init_vocab (t0 : Timestamp) :
+    (GraphState.init t0).vocab =
+      [{ eventId := 1, kind := kLease, action := .add, version := 1 },
+       { eventId := 1, kind := kRetired, action := .add, version := 1 }] ∧
+    (GraphState.init t0).vocabVersion = 1 ∧
+    (GraphState.init t0).activeVocabulary = [kLease, kRetired] ∧
+    (GraphState.init t0).changesAt 1 =
+      [.vocab { eventId := 1, kind := kRetired, action := .add, version := 1 },
+       .vocab { eventId := 1, kind := kLease, action := .add, version := 1 }] :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+theorem addKind_reserved_fails (s : GraphState) (now : Timestamp) (k : Kind)
+    (h : isReserved k = true) :
+    step s now (.addKind k) =
+      .error (.invariantViolation "INVARIANT: kind name is reserved") := by
+  simp [step, h]
+
+theorem addKind_ok_iff (s : GraphState) (now : Timestamp) (k : Kind) :
+    (∃ eid s', step s now (.addKind k) = .ok (eid, s')) ↔
+      isReserved k = false ∧ s.kindExists k = false := by
+  constructor
+  · intro ⟨eid, s', h⟩
+    unfold step at h
+    dsimp only at h
+    split at h; · contradiction
+    next hres =>
+      split at h; · contradiction
+      split at h; · contradiction
+      next hex =>
+        exact ⟨by simpa using hres, by simpa using hex⟩
+  · intro ⟨hres, hex⟩
+    have hret : s.kindRetired k = false := by
+      simp only [GraphState.kindExists, List.any_eq_false, beq_iff_eq] at hex
+      simp only [GraphState.kindRetired, List.any_eq_false, Bool.and_eq_true, beq_iff_eq, not_and]
+      exact fun v hv hk => absurd hk (hex v hv)
+    simp [step, hres, hex, hret]
+
+theorem addKind_ok_not_reserved (s s' : GraphState) (now : Timestamp) (k : Kind) (eid : EventId)
+    (h : step s now (.addKind k) = .ok (eid, s')) :
+    isReserved k = false ∧ isSeedKind k = false ∧ k ≠ kRetired ∧ k ≠ kLease := by
+  have hres := ((addKind_ok_iff s now k).mp ⟨eid, s', h⟩).1
+  exact ⟨hres, not_reserved_not_seed k hres⟩
+
+def ReservedIsSeed (s : GraphState) : Prop :=
+  ∀ v ∈ s.vocab, (isReserved v.kind = true ↔ isSeedKind v.kind = true)
+
+theorem init_reservedIsSeed (t0 : Timestamp) : ReservedIsSeed (GraphState.init t0) := by
+  intro v hv
+  rw [(init_vocab t0).1] at hv
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+  rcases hv with rfl | rfl <;> decide
+
+theorem step_preserves_reservedIsSeed
+    (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
+    (hr : ReservedIsSeed s) (hstep : step s now op = .ok (eid, s')) : ReservedIsSeed s' := by
+  cases op with
+  | addKind k =>
+    have ⟨hres, hseed, _, _⟩ := addKind_ok_not_reserved s s' now k eid hstep
+    rw [ReservedIsSeed, (vocab_version_addKind s s' now k eid hstep).2.2]
+    intro v hv
+    rcases List.mem_cons.mp hv with rfl | hv'
+    · simp [hres, hseed]
+    · exact hr v hv'
+  | retireKind k =>
+    rw [ReservedIsSeed, (vocab_version_retireKind s s' now k eid hstep).2.2]
+    intro v hv
+    rcases List.mem_cons.mp hv with rfl | hv'
+    · unfold step at hstep
+      dsimp only at hstep
+      split at hstep; · contradiction
+      split at hstep; · contradiction
+      next hex =>
+        simp only [Bool.not_eq_true', Bool.not_eq_false, GraphState.kindExists, List.any_eq_true,
+                   beq_iff_eq] at hex
+        have ⟨w, hw, hwk⟩ := hex
+        exact hwk ▸ hr w hw
+    · exact hr v hv'
+  | _ =>
+    rw [ReservedIsSeed,
+        vocab_untouched s s' now _ eid (by constructor <;> intro _ h <;> cases h) hstep]
+    exact hr
+
+theorem kindExists_reserved_iff_seed (s : GraphState) (hr : ReservedIsSeed s) (k : Kind)
+    (h : s.kindExists k = true) : isReserved k = true ↔ isSeedKind k = true := by
+  simp only [GraphState.kindExists, List.any_eq_true, beq_iff_eq] at h
+  have ⟨v, hv, hk⟩ := h
+  exact hk ▸ hr v hv
+
+theorem reserved_kindActive_iff_seed (s : GraphState) (hwf : WellFormed s)
+    (hr : ReservedIsSeed s) (k : Kind) (h : isReserved k = true) :
+    s.kindActive k = true ↔ isSeedKind k = true := by
+  constructor
+  · intro hact
+    simp only [GraphState.kindActive, Bool.and_eq_true] at hact
+    exact (kindExists_reserved_iff_seed s hr k hact.1).mp h
+  · intro hseed
+    have ⟨hex, hret⟩ := hwf.seedLocked.1 k (by simpa [isSeedKind] using hseed)
+    simp [GraphState.kindActive, hex, hret]
+
+theorem retireKind_reserved_fails (s : GraphState) (hr : ReservedIsSeed s) (now : Timestamp)
+    (k : Kind) (h : isReserved k = true) :
+    step s now (.retireKind k) =
+      .error (if isSeedKind k then .invariantViolation "INVARIANT: seed kind is permanently locked"
+              else .notFound "NOT_FOUND: unknown kind") := by
+  cases hseed : isSeedKind k with
+  | true => simp [step, hseed]
+  | false =>
+    have hex : s.kindExists k = false := by
+      cases hex : s.kindExists k with
+      | false => rfl
+      | true =>
+        rw [(kindExists_reserved_iff_seed s hr k hex).mp h] at hseed
+        contradiction
+    simp [step, hseed, hex]
+
+theorem step_keeps_reserved_rows
+    (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
+    (hr : ReservedIsSeed s) (hstep : step s now op = .ok (eid, s')) :
+    (s'.vocab.filter fun v => isReserved v.kind) = s.vocab.filter fun v => isReserved v.kind := by
+  cases op with
+  | addKind k =>
+    have hres := (addKind_ok_not_reserved s s' now k eid hstep).1
+    rw [(vocab_version_addKind s s' now k eid hstep).2.2]
+    exact List.filter_cons_of_neg (by simp [hres])
+  | retireKind k =>
+    have hres : isReserved k = false := by
+      cases hres : isReserved k with
+      | false => rfl
+      | true =>
+        rw [retireKind_reserved_fails s hr now k hres] at hstep
+        contradiction
+    rw [(vocab_version_retireKind s s' now k eid hstep).2.2]
+    exact List.filter_cons_of_neg (by simp [hres])
+  | _ =>
+    rw [vocab_untouched s s' now _ eid (by constructor <;> intro _ h <;> cases h) hstep]
+
+theorem recordNode_ok_iff (s s' : GraphState) (now : Timestamp) (nid : NodeId) (k : Kind)
+    (val : Option String) (eid : EventId) :
+    step s now (.recordNode nid k val) = .ok (eid, s') ↔
+      s.kindActive k = true ∧ s.nodeRetired nid = false ∧ (k = kRetired → val = none) ∧
+      eid = s.lastEventId + 1 ∧
+      s' = { s with
+        events := nextEvent s now :: s.events
+        nodes := { eventId := s.lastEventId + 1, nodeId := nid, kind := k, value := val }
+          :: s.nodes } := by
+  constructor
+  · intro h
+    unfold step at h
+    dsimp only at h
+    split at h; · contradiction
+    next hact =>
+      split at h; · contradiction
+      next hret =>
+        split at h; · contradiction
+        next hval =>
+          simp only [Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, rfl⟩
+          refine ⟨by simpa using hact, by simpa using hret, ?_, rfl, rfl⟩
+          intro hk
+          simpa [hk] using hval
+  · intro ⟨hact, hret, hval, he, hs⟩
+    subst he hs
+    by_cases hk : k = kRetired
+    · simp [step, nextEvent, hact, hret, hval hk]
+    · simp [step, nextEvent, hact, hret, hk]
+
+theorem recordNode_user_kind_ok (s : GraphState) (now : Timestamp) (nid : NodeId) (k : Kind)
+    (val : Option String) (hact : s.kindActive k = true) (hres : isReserved k = false)
+    (hret : s.nodeRetired nid = false) :
+    ∃ s', step s now (.recordNode nid k val) = .ok (s.lastEventId + 1, s') :=
+  ⟨_, (recordNode_ok_iff s _ now nid k val _).mpr
+    ⟨hact, hret, fun hk => absurd hk (not_reserved_not_seed k hres).2.1, rfl, rfl⟩⟩
+
+theorem recordEdge_unretired_ok_iff (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId) (hk : k ≠ kRetired) :
+    step s now (.recordEdge x src dst k) = .ok (eid, s') ↔
+      s.kindActive k = true ∧ s.edgeRetired x = false ∧
+      s.nodeActive src = true ∧ s.nodeActive dst = true ∧
+      eid = s.lastEventId + 1 ∧
+      s' = { s with
+        events := nextEvent s now :: s.events
+        edges := { eventId := s.lastEventId + 1, edgeId := x, srcNodeId := src,
+                   dstNodeId := dst, kind := k } :: s.edges } := by
+  constructor
+  · intro h
+    unfold step at h
+    dsimp only at h
+    split at h; · contradiction
+    next hact =>
+      split at h; · contradiction
+      next hret =>
+        split at h; · contradiction
+        next hex =>
+          split at h; · contradiction
+          next hnr =>
+            split at h
+            · next hkr => exact absurd (by simpa using hkr) hk
+            · simp only [Except.ok.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨rfl, rfl⟩
+              simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at hex hnr
+              refine ⟨by simpa using hact, by simpa using hret, ?_, ?_, rfl, rfl⟩
+              · simp [GraphState.nodeActive, hex.1, hnr.1]
+              · simp [GraphState.nodeActive, hex.2, hnr.2]
+  · intro ⟨hact, hret, hsrc, hdst, he, hs⟩
+    subst he hs
+    simp only [GraphState.nodeActive, Bool.and_eq_true, Bool.not_eq_true'] at hsrc hdst
+    simp [step, nextEvent, hact, hret, hsrc.1, hsrc.2, hdst.1, hdst.2, hk]
+
+theorem recordEdge_user_kind_ok (s : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (hact : s.kindActive k = true) (hres : isReserved k = false)
+    (hret : s.edgeRetired x = false) (hsrc : s.nodeActive src = true)
+    (hdst : s.nodeActive dst = true) :
+    ∃ s', step s now (.recordEdge x src dst k) = .ok (s.lastEventId + 1, s') :=
+  ⟨_, (recordEdge_unretired_ok_iff s _ now x src dst k _ (not_reserved_not_seed k hres).2.1).mpr
+    ⟨hact, hret, hsrc, hdst, rfl, rfl⟩⟩
+
+theorem addKind_then_recordNode (s s' : GraphState) (now now' : Timestamp) (k : Kind)
+    (eid : EventId) (h : step s now (.addKind k) = .ok (eid, s')) (nid : NodeId)
+    (val : Option String) (hret : s'.nodeRetired nid = false) :
+    ∃ s'', step s' now' (.recordNode nid k val) = .ok (eid + 1, s'') := by
+  have ⟨hres, _⟩ := addKind_ok_not_reserved s s' now k eid h
+  have hex := ((addKind_ok_iff s now k).mp ⟨eid, s', h⟩).2
+  have hvocab := (vocab_version_addKind s s' now k eid h).2.2
+  have hact : s'.kindActive k = true := by
+    simp only [GraphState.kindExists, List.any_eq_false, beq_iff_eq] at hex
+    simp only [GraphState.kindActive, GraphState.kindExists, GraphState.kindRetired, hvocab,
+               List.any_cons, beq_self_eq_true, Bool.true_or, Bool.true_and, Bool.not_eq_true',
+               Bool.or_eq_false_iff, List.any_eq_false, Bool.and_eq_true,
+               beq_iff_eq, not_and]
+    exact ⟨by decide, fun v hv hk => absurd hk (hex v hv)⟩
+  have ⟨s'', hs''⟩ := recordNode_user_kind_ok s' now' nid k val hact hres hret
+  rw [(step_clock s s' now (.addKind k) eid h).1] at hs''
+  exact ⟨s'', hs''⟩
+
+def KeepsActive (s s' : GraphState) : Prop :=
+  (∀ n, s.nodeActive n = true → s'.nodeActive n = true) ∧
+  (∀ r ∈ s.activeNodes, r ∈ s'.activeNodes ∨
+    ∃ r' ∈ s'.activeNodes, r'.nodeId = r.nodeId ∧ r'.kind = r.kind ∧ s'.nodes = r' :: s.nodes) ∧
+  (∀ e ∈ s.activeEdges, e ∈ s'.activeEdges ∨
+    ∃ e' ∈ s'.activeEdges, e'.edgeId = e.edgeId ∧ s'.edges = e' :: s.edges)
+
+private theorem activeNodes_go_congr (s s' : GraphState)
+    (h : ∀ n, s'.nodeRetired n = s.nodeRetired n) (seen : List (NodeId × Kind))
+    (l : List NodeRow) :
+    GraphState.activeNodes.go s' seen l = GraphState.activeNodes.go s seen l := by
+  induction l generalizing seen with
+  | nil => simp [GraphState.activeNodes.go]
+  | cons x xs ih => simp only [GraphState.activeNodes.go, h, ih]
+
+private theorem activeNodes_cons (s s' : GraphState) (row : NodeRow)
+    (hn : s'.nodes = row :: s.nodes) (hret : ∀ n, s'.nodeRetired n = s.nodeRetired n)
+    (hrow : s.nodeRetired row.nodeId = false) (r : NodeRow) :
+    r ∈ s'.activeNodes ↔
+      r = row ∨ (r ∈ s.activeNodes ∧ ¬(r.nodeId = row.nodeId ∧ r.kind = row.kind)) := by
+  rw [activeNodes_exact, activeNodes_exact, hn, hret]
+  by_cases hm : row.nodeId = r.nodeId ∧ row.kind = r.kind
+  · rw [List.find?_cons_of_pos (by simp [hm])]
+    constructor
+    · intro ⟨h1, _⟩
+      exact Or.inl (Option.some.inj h1).symm
+    · intro h
+      rcases h with rfl | ⟨_, hne⟩
+      · exact ⟨rfl, hrow⟩
+      · exact absurd ⟨hm.1.symm, hm.2.symm⟩ hne
+  · rw [List.find?_cons_of_neg (by simpa using hm)]
+    constructor
+    · intro h
+      exact Or.inr ⟨h, fun hc => hm ⟨hc.1.symm, hc.2.symm⟩⟩
+    · intro h
+      rcases h with rfl | ⟨h, _⟩
+      · exact absurd ⟨rfl, rfl⟩ hm
+      · exact h
+
+private theorem activeEdges_mono (s s' : GraphState) (he : s'.edges = s.edges)
+    (hna : ∀ n, s.nodeActive n = true → s'.nodeActive n = true) (r : EdgeRow)
+    (h : r ∈ s.activeEdges) : r ∈ s'.activeEdges := by
+  have ⟨hf, hret, hsrc, hdst⟩ := (activeEdges_exact s r).mp h
+  refine (activeEdges_exact s' r).mpr ⟨he ▸ hf, ?_, hna _ hsrc, hna _ hdst⟩
+  simpa [GraphState.edgeRetired, he] using hret
+
+private theorem activeEdges_cons (s s' : GraphState) (row : EdgeRow)
+    (he : s'.edges = row :: s.edges) (hk : row.kind ≠ kRetired)
+    (hna : ∀ n, s'.nodeActive n = s.nodeActive n)
+    (hret : s.edgeRetired row.edgeId = false)
+    (hsrc : s.nodeActive row.srcNodeId = true) (hdst : s.nodeActive row.dstNodeId = true)
+    (r : EdgeRow) :
+    r ∈ s'.activeEdges ↔ r = row ∨ (r ∈ s.activeEdges ∧ r.edgeId ≠ row.edgeId) := by
+  have hre : ∀ y, s'.edgeRetired y = s.edgeRetired y := by
+    intro y
+    simp [GraphState.edgeRetired, he, hk]
+  rw [activeEdges_exact, activeEdges_exact, he, hre, hna, hna]
+  by_cases hm : row.edgeId = r.edgeId
+  · rw [List.find?_cons_of_pos (by simp [hm])]
+    constructor
+    · intro ⟨h1, _⟩
+      exact Or.inl (Option.some.inj h1).symm
+    · intro h
+      rcases h with rfl | ⟨_, hne⟩
+      · exact ⟨rfl, hret, hsrc, hdst⟩
+      · exact absurd hm.symm hne
+  · rw [List.find?_cons_of_neg (by simpa using hm)]
+    constructor
+    · intro h
+      exact Or.inr ⟨h, fun hc => hm hc.symm⟩
+    · intro h
+      rcases h with rfl | ⟨h, _⟩
+      · exact absurd rfl hm
+      · exact h
+
+theorem recordNode_unretired_activeNodes (s s' : GraphState) (now : Timestamp) (nid : NodeId)
+    (k : Kind) (val : Option String) (eid : EventId)
+    (h : step s now (.recordNode nid k val) = .ok (eid, s')) (hk : k ≠ kRetired) (r : NodeRow) :
+    r ∈ s'.activeNodes ↔
+      r = { eventId := eid, nodeId := nid, kind := k, value := val } ∨
+      (r ∈ s.activeNodes ∧ ¬(r.nodeId = nid ∧ r.kind = k)) := by
+  have ⟨_, hret, _, he, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  subst he hs
+  exact activeNodes_cons s _ _ rfl (fun n => by simp [GraphState.nodeRetired, hk]) hret r
+
+theorem recordNode_unretired_nodeActive (s s' : GraphState) (now : Timestamp) (nid : NodeId)
+    (k : Kind) (val : Option String) (eid : EventId)
+    (h : step s now (.recordNode nid k val) = .ok (eid, s')) (hk : k ≠ kRetired) :
+    s'.nodeActive nid = true ∧ (∀ n, s'.nodeRetired n = s.nodeRetired n) ∧
+      ∀ n, s.nodeActive n = true → s'.nodeActive n = true := by
+  have ⟨_, hret, _, he, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  subst he hs
+  have hre : ∀ n, ({ s with
+      events := nextEvent s now :: s.events
+      nodes := { eventId := s.lastEventId + 1, nodeId := nid, kind := k, value := val }
+        :: s.nodes } : GraphState).nodeRetired n = s.nodeRetired n := by
+    intro n
+    simp [GraphState.nodeRetired, hk]
+  refine ⟨?_, hre, ?_⟩
+  · simp [GraphState.nodeActive, hre, hret, GraphState.nodeExists]
+  · intro n hn
+    simp only [GraphState.nodeActive, hre, Bool.and_eq_true] at hn ⊢
+    refine ⟨?_, hn.2⟩
+    simp only [GraphState.nodeExists, List.any_cons, Bool.or_eq_true]
+    exact Or.inr hn.1
+
+theorem recordNode_unretired_activeEdges (s s' : GraphState) (now : Timestamp) (nid : NodeId)
+    (k : Kind) (val : Option String) (eid : EventId)
+    (h : step s now (.recordNode nid k val) = .ok (eid, s')) (hk : k ≠ kRetired) (e : EdgeRow)
+    (he : e ∈ s.activeEdges) : e ∈ s'.activeEdges := by
+  have hna := (recordNode_unretired_nodeActive s s' now nid k val eid h hk).2.2
+  have ⟨_, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  exact activeEdges_mono s s' (by rw [hs]) hna e he
+
+theorem recordEdge_nodes_unchanged (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId)
+    (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) :
+    s'.nodes = s.nodes ∧ s'.activeNodes = s.activeNodes ∧
+      ∀ n, s'.nodeActive n = s.nodeActive n := by
+  have hn : s'.nodes = s.nodes := by
+    unfold step at h
+    dsimp only at h
+    repeat (any_goals (first | contradiction | split at h))
+    all_goals
+      simp only [Except.ok.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨_, rfl⟩
+      rfl
+  have hre : ∀ n, s'.nodeRetired n = s.nodeRetired n := by
+    intro n
+    simp [GraphState.nodeRetired, hn]
+  refine ⟨hn, ?_, ?_⟩
+  · unfold GraphState.activeNodes
+    rw [hn]
+    exact activeNodes_go_congr s s' hre [] s.nodes
+  · intro n
+    simp [GraphState.nodeActive, GraphState.nodeExists, hre, hn]
+
+theorem recordEdge_unretired_activeEdges (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId)
+    (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) (hk : k ≠ kRetired) (r : EdgeRow) :
+    r ∈ s'.activeEdges ↔
+      r = { eventId := eid, edgeId := x, srcNodeId := src, dstNodeId := dst, kind := k } ∨
+      (r ∈ s.activeEdges ∧ r.edgeId ≠ x) := by
+  have hna := (recordEdge_nodes_unchanged s s' now x src dst k eid h).2.2
+  have ⟨_, hret, hsrc, hdst, he, hs⟩ :=
+    (recordEdge_unretired_ok_iff s s' now x src dst k eid hk).mp h
+  subst he
+  exact activeEdges_cons s s' _ (by rw [hs]) hk hna hret hsrc hdst r
+
+theorem recordEdge_unretired_edgeById (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId)
+    (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) (hk : k ≠ kRetired) :
+    s'.edgeById x =
+      some { eventId := eid, edgeId := x, srcNodeId := src, dstNodeId := dst, kind := k } :=
+  (edgeById_exact s' x _).mpr
+    ⟨(recordEdge_unretired_activeEdges s s' now x src dst k eid h hk _).mpr (Or.inl rfl), rfl⟩
+
+theorem recordNode_unretired_keepsActive (s s' : GraphState) (now : Timestamp) (nid : NodeId)
+    (k : Kind) (val : Option String) (eid : EventId)
+    (h : step s now (.recordNode nid k val) = .ok (eid, s')) (hk : k ≠ kRetired) :
+    KeepsActive s s' := by
+  have ⟨_, _, hna⟩ := recordNode_unretired_nodeActive s s' now nid k val eid h hk
+  have ⟨_, _, _, heid, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  refine ⟨hna, ?_, ?_⟩
+  · intro r hr
+    by_cases hm : r.nodeId = nid ∧ r.kind = k
+    · exact Or.inr ⟨{ eventId := eid, nodeId := nid, kind := k, value := val },
+        (recordNode_unretired_activeNodes s s' now nid k val eid h hk _).mpr (Or.inl rfl),
+        hm.1.symm, hm.2.symm, by rw [hs, heid]⟩
+    · exact Or.inl ((recordNode_unretired_activeNodes s s' now nid k val eid h hk r).mpr
+        (Or.inr ⟨hr, hm⟩))
+  · intro e he
+    exact Or.inl (recordNode_unretired_activeEdges s s' now nid k val eid h hk e he)
+
+theorem recordEdge_unretired_keepsActive (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId)
+    (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) (hk : k ≠ kRetired) :
+    KeepsActive s s' := by
+  have ⟨_, han, hna⟩ := recordEdge_nodes_unchanged s s' now x src dst k eid h
+  have ⟨_, _, _, _, heid, hs⟩ := (recordEdge_unretired_ok_iff s s' now x src dst k eid hk).mp h
+  refine ⟨fun n hn => (hna n).trans hn, fun r hr => Or.inl (han ▸ hr), ?_⟩
+  intro e he
+  by_cases hid : e.edgeId = x
+  · exact Or.inr ⟨{ eventId := eid, edgeId := x, srcNodeId := src, dstNodeId := dst, kind := k },
+      (recordEdge_unretired_activeEdges s s' now x src dst k eid h hk _).mpr (Or.inl rfl),
+      hid.symm, by rw [hs, heid]⟩
+  · exact Or.inl ((recordEdge_unretired_activeEdges s s' now x src dst k eid h hk e).mpr
+      (Or.inr ⟨he, hid⟩))
+
+theorem recordNode_user_kind_keepsActive (s s' : GraphState) (now : Timestamp) (nid : NodeId)
+    (k : Kind) (val : Option String) (eid : EventId)
+    (h : step s now (.recordNode nid k val) = .ok (eid, s')) (hres : isReserved k = false) :
+    KeepsActive s s' :=
+  recordNode_unretired_keepsActive s s' now nid k val eid h (not_reserved_not_seed k hres).2.1
+
+theorem recordEdge_user_kind_keepsActive (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId)
+    (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) (hres : isReserved k = false) :
+    KeepsActive s s' :=
+  recordEdge_unretired_keepsActive s s' now x src dst k eid h (not_reserved_not_seed k hres).2.1
+
+theorem recordNode_tombstones_iff (s s' : GraphState) (now : Timestamp) (nid : NodeId)
+    (k : Kind) (val : Option String) (eid : EventId)
+    (h : step s now (.recordNode nid k val) = .ok (eid, s')) :
+    s'.nodeActive nid = false ↔ k = kRetired := by
+  constructor
+  · intro hna
+    by_cases hk : k = kRetired
+    · exact hk
+    · rw [(recordNode_unretired_nodeActive s s' now nid k val eid h hk).1] at hna
+      contradiction
+  · intro hk
+    have ⟨_, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+    simp [GraphState.nodeActive, GraphState.nodeRetired, hs, hk]
+
+theorem recordEdge_tombstones_iff (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId)
+    (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) :
+    s'.edgeById x = none ↔ k = kRetired := by
+  constructor
+  · intro hnone
+    by_cases hk : k = kRetired
+    · exact hk
+    · rw [recordEdge_unretired_edgeById s s' now x src dst k eid h hk] at hnone
+      contradiction
+  · intro hk
+    have hedges : s'.edges =
+        { eventId := eid, edgeId := x, srcNodeId := src, dstNodeId := dst, kind := k }
+          :: s.edges := by
+      unfold step at h
+      dsimp only at h
+      repeat (any_goals (first | contradiction | split at h))
+      all_goals
+        simp only [Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl⟩
+        rfl
+    have hret : s'.edgeRetired x = true := by
+      simp [GraphState.edgeRetired, hedges, hk]
+    rw [edgeById_eq_none_iff]
+    intro r hr hid
+    rw [← hid, ((activeEdges_exact s' r).mp hr).2.1] at hret
+    contradiction
+
+theorem keepsActive_carries (s s' : GraphState) (h : KeepsActive s s') (n : NodeId) (k : Kind)
+    (hc : s.carries n k = true) : s'.carries n k = true := by
+  simp only [GraphState.carries, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hc ⊢
+  have ⟨r, hr, hid, hk⟩ := hc
+  rcases h.2.1 r hr with hr' | ⟨r', hr', hid', hk', _⟩
+  · exact ⟨r, hr', hid, hk⟩
+  · exact ⟨r', hr', hid'.trans hid, hk'.trans hk⟩
+
+theorem keepsActive_edge_ids (s s' : GraphState) (h : KeepsActive s s') (e : EdgeRow)
+    (he : e ∈ s.activeEdges) : ∃ e' ∈ s'.activeEdges, e'.edgeId = e.edgeId := by
+  rcases h.2.2 e he with he' | ⟨e', he', hid, _⟩
+  · exact ⟨e, he', rfl⟩
+  · exact ⟨e', he', hid⟩
+
+theorem keepsActive_unwritten (s s' : GraphState) (h : KeepsActive s s') :
+    (s'.nodes = s.nodes → ∀ r ∈ s.activeNodes, r ∈ s'.activeNodes) ∧
+    (s'.edges = s.edges → ∀ e ∈ s.activeEdges, e ∈ s'.activeEdges) := by
+  constructor
+  · intro hn r hr
+    rcases h.2.1 r hr with hr' | ⟨r', _, _, _, hcons⟩
+    · exact hr'
+    · exact absurd (hcons.symm.trans hn) (List.cons_ne_self r' s.nodes)
+  · intro he e hm
+    rcases h.2.2 e hm with hm' | ⟨e', _, _, hcons⟩
+    · exact hm'
+    · exact absurd (hcons.symm.trans he) (List.cons_ne_self e' s.edges)
+
+private theorem keepsActive_of_same_rows (s s' : GraphState) (hn : s'.nodes = s.nodes)
+    (he : s'.edges = s.edges) : KeepsActive s s' := by
+  have hre : ∀ n, s'.nodeRetired n = s.nodeRetired n := by
+    intro n
+    simp [GraphState.nodeRetired, hn]
+  have hna : ∀ n, s'.nodeActive n = s.nodeActive n := by
+    intro n
+    simp [GraphState.nodeActive, GraphState.nodeExists, hre, hn]
+  have han : s'.activeNodes = s.activeNodes := by
+    unfold GraphState.activeNodes
+    rw [hn]
+    exact activeNodes_go_congr s s' hre [] s.nodes
+  exact ⟨fun n h => (hna n).trans h, fun r hr => Or.inl (han ▸ hr),
+    fun e hm => Or.inl (activeEdges_mono s s' he (fun n h => (hna n).trans h) e hm)⟩
+
+theorem step_keepsActive (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
+    (hop : (∀ nid val, op ≠ .recordNode nid kRetired val) ∧
+      (∀ x src dst, op ≠ .recordEdge x src dst kRetired))
+    (h : step s now op = .ok (eid, s')) : KeepsActive s s' := by
+  cases op with
+  | recordNode nid k val =>
+    exact recordNode_unretired_keepsActive s s' now nid k val eid h
+      (fun hk => hop.1 nid val (by rw [hk]))
+  | recordEdge x src dst k =>
+    exact recordEdge_unretired_keepsActive s s' now x src dst k eid h
+      (fun hk => hop.2 x src dst (by rw [hk]))
+  | _ =>
+    apply keepsActive_of_same_rows
+    all_goals
+      unfold step at h
+      dsimp only at h
+      repeat (any_goals (first | contradiction | split at h))
+      all_goals
+        simp only [Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨_, rfl⟩
+        rfl
+
+theorem recordEdge_unretired_neighbours (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId)
+    (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) (hk : k ≠ kRetired) (n : NodeId)
+    (r : EdgeRow) :
+    (r ∈ s'.edgesFrom n ↔
+      (r = { eventId := eid, edgeId := x, srcNodeId := src, dstNodeId := dst, kind := k } ∧
+        src = n) ∨ (r ∈ s.edgesFrom n ∧ r.edgeId ≠ x)) ∧
+    (r ∈ s'.edgesTo n ↔
+      (r = { eventId := eid, edgeId := x, srcNodeId := src, dstNodeId := dst, kind := k } ∧
+        dst = n) ∨ (r ∈ s.edgesTo n ∧ r.edgeId ≠ x)) := by
+  have hex := recordEdge_unretired_activeEdges s s' now x src dst k eid h hk r
+  simp only [edgesFrom_exact, edgesTo_exact, hex]
+  constructor
+  · constructor
+    · intro ⟨hm, hn⟩
+      rcases hm with rfl | ⟨hm, hid⟩
+      · exact Or.inl ⟨rfl, hn⟩
+      · exact Or.inr ⟨⟨hm, hn⟩, hid⟩
+    · intro hm
+      rcases hm with ⟨rfl, hn⟩ | ⟨⟨hm, hn⟩, hid⟩
+      · exact ⟨Or.inl rfl, hn⟩
+      · exact ⟨Or.inr ⟨hm, hid⟩, hn⟩
+  · constructor
+    · intro ⟨hm, hn⟩
+      rcases hm with rfl | ⟨hm, hid⟩
+      · exact Or.inl ⟨rfl, hn⟩
+      · exact Or.inr ⟨⟨hm, hn⟩, hid⟩
+    · intro hm
+      rcases hm with ⟨rfl, hn⟩ | ⟨⟨hm, hn⟩, hid⟩
+      · exact ⟨Or.inl rfl, hn⟩
+      · exact ⟨Or.inr ⟨hm, hid⟩, hn⟩
+
+theorem recordNode_untouched (s s' : GraphState) (now : Timestamp) (nid : NodeId) (k : Kind)
+    (val : Option String) (eid : EventId)
+    (h : step s now (.recordNode nid k val) = .ok (eid, s')) :
+    s'.vocab = s.vocab ∧ s'.edges = s.edges ∧ s'.claims = s.claims ∧
+    (∀ t, s'.activeClaims t = s.activeClaims t) ∧
+    (∀ n t, s'.leaseOn n t = s.leaseOn n t) ∧
+    (∀ n t, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n t) ∧
+    s'.activeClaims s'.lastRecordedAt = s.activeClaims (maxTs s.lastRecordedAt now) := by
+  have ⟨_, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  subst hs
+  exact ⟨rfl, rfl, rfl, fun _ => rfl, fun _ _ => rfl, fun _ _ => rfl, rfl⟩
+
+theorem recordEdge_untouched (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId)
+    (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) :
+    s'.vocab = s.vocab ∧ s'.nodes = s.nodes ∧ s'.claims = s.claims ∧
+    (∀ t, s'.activeClaims t = s.activeClaims t) ∧
+    (∀ n t, s'.leaseOn n t = s.leaseOn n t) ∧
+    (∀ n t, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n t) ∧
+    s'.activeClaims s'.lastRecordedAt = s.activeClaims (maxTs s.lastRecordedAt now) := by
+  unfold step at h
+  dsimp only at h
+  repeat (any_goals (first | contradiction | split at h))
+  all_goals
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨_, rfl⟩
+    exact ⟨rfl, rfl, rfl, fun _ => rfl, fun _ _ => rfl, fun _ _ => rfl, rfl⟩
+
+theorem step_keeps_recordedAt (s s' : GraphState) (now : Timestamp) (op : WriteOp)
+    (eid : EventId) (hn : NoDuplicateRows s) (h : step s now op = .ok (eid, s')) (c : Change)
+    (hc : s.hasChange c) : s'.recordedAt c.eventId = s.recordedAt c.eventId := by
+  have ⟨_, hev⟩ := step_event_id_and_clock s s' now op eid h
+  have hfind : (nextEvent s now :: s.events).find? (fun e => e.eventId == c.eventId) =
+      s.events.find? (fun e => e.eventId == c.eventId) := by
+    apply List.find?_cons_of_neg
+    simp only [nextEvent, beq_iff_eq]
+    exact fun heq => Nat.not_succ_le_self _ (heq ▸ hn.bounded c hc)
+  simp only [GraphState.recordedAt, hev, hfind]
+
+theorem step_keeps_claimHistory (s s' : GraphState) (now : Timestamp) (op : WriteOp)
+    (eid : EventId) (hn : NoDuplicateRows s) (h : step s now op = .ok (eid, s'))
+    (hc : s'.claims = s.claims) (n : NodeId) : s'.claimHistory n = s.claimHistory n := by
+  simp only [GraphState.claimHistory, hc]
+  apply List.map_congr_left
+  intro c hm
+  have hrec : s'.recordedAt c.eventId = s.recordedAt c.eventId :=
+    step_keeps_recordedAt s s' now op eid hn h (.claim c) (List.mem_filter.mp hm).1
+  rw [hrec]
+
+inductive Reachable : GraphState → Prop where
+  | init (t0 : Timestamp) : Reachable (GraphState.init t0)
+  | step (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
+      (hs : Reachable s) (hstep : step s now op = .ok (eid, s')) : Reachable s'
+
+theorem reachable_wellFormed (s : GraphState) (h : Reachable s) : WellFormed s := by
+  induction h with
+  | init t0 => exact init_wellFormed t0
+  | step s s' now op eid _ hstep ih => exact step_preserves_wellFormed s s' now op eid ih hstep
+
+theorem reachable_latestRows (s : GraphState) (h : Reachable s) : LatestRows s := by
+  induction h with
+  | init t0 => exact init_latestRows t0
+  | step s s' now op eid _ hstep ih => exact step_preserves_latestRows s s' now op eid ih hstep
+
+theorem reachable_eventsMatchRows (s : GraphState) (h : Reachable s) : EventsMatchRows s := by
+  induction h with
+  | init t0 => exact init_eventsMatchRows t0
+  | step s s' now op eid _ hstep ih =>
+    exact step_preserves_eventsMatchRows s s' now op eid ih hstep
+
+theorem reachable_noDuplicateRows (s : GraphState) (h : Reachable s) : NoDuplicateRows s := by
+  induction h with
+  | init t0 => exact init_noDuplicateRows t0
+  | step s s' now op eid _ hstep ih =>
+    exact step_preserves_noDuplicateRows s s' now op eid ih hstep
+
+theorem reachable_reservedIsSeed (s : GraphState) (h : Reachable s) : ReservedIsSeed s := by
+  induction h with
+  | init t0 => exact init_reservedIsSeed t0
+  | step s s' now op eid _ hstep ih =>
+    exact step_preserves_reservedIsSeed s s' now op eid ih hstep
+
+theorem reachable_kindExists_reserved_iff_seed (s : GraphState) (h : Reachable s) (k : Kind)
+    (hk : s.kindExists k = true) : isReserved k = true ↔ isSeedKind k = true :=
+  kindExists_reserved_iff_seed s (reachable_reservedIsSeed s h) k hk
+
+theorem reachable_reserved_kindActive_iff_seed (s : GraphState) (h : Reachable s) (k : Kind)
+    (hk : isReserved k = true) : s.kindActive k = true ↔ isSeedKind k = true :=
+  reserved_kindActive_iff_seed s (reachable_wellFormed s h) (reachable_reservedIsSeed s h) k hk
+
+theorem reachable_reserved_rows (s : GraphState) (h : Reachable s) :
+    (s.vocab.filter fun v => isReserved v.kind) =
+      [{ eventId := 1, kind := kLease, action := .add, version := 1 },
+       { eventId := 1, kind := kRetired, action := .add, version := 1 }] := by
+  induction h with
+  | init t0 => rfl
+  | step s s' now op eid hs hstep ih =>
+    rw [step_keeps_reserved_rows s s' now op eid (reachable_reservedIsSeed s hs) hstep]
+    exact ih
+
+theorem addKind_result (s : GraphState) (now : Timestamp) (k : Kind) :
+    step s now (.addKind k) =
+      if isReserved k then
+        .error (.invariantViolation "INVARIANT: kind name is reserved")
+      else if s.kindRetired k then
+        .error (.invariantViolation "INVARIANT: cannot re-add retired kind")
+      else if s.kindExists k then
+        .error (.invariantViolation "INVARIANT: kind already exists")
+      else
+        .ok (s.lastEventId + 1, { s with
+          events := nextEvent s now :: s.events
+          vocab := { eventId := s.lastEventId + 1, kind := k, action := .add,
+                     version := s.vocabVersion + 1 } :: s.vocab }) :=
+  rfl
+
+theorem addKind_retired_fails (s : GraphState) (now : Timestamp) (k : Kind)
+    (hres : isReserved k = false) (hret : s.kindRetired k = true) :
+    step s now (.addKind k) =
+      .error (.invariantViolation "INVARIANT: cannot re-add retired kind") := by
+  simp [addKind_result, hres, hret]
+
+theorem addKind_existing_fails (s : GraphState) (now : Timestamp) (k : Kind)
+    (hres : isReserved k = false) (hret : s.kindRetired k = false)
+    (hex : s.kindExists k = true) :
+    step s now (.addKind k) =
+      .error (.invariantViolation "INVARIANT: kind already exists") := by
+  simp [addKind_result, hres, hret, hex]
 
 end GraphStoreSpec

@@ -182,7 +182,7 @@ impl World {
                 setup.push(op);
                 let i = self.node(setup);
                 self.node_alive[i as usize] = false;
-                Op::Node(nid(i), "retired".into(), None)
+                Op::Node(nid(i), "flygraph:retired".into(), None)
             }
             K::EdgeNew => {
                 let (a, b) = (self.node(setup), self.node(setup));
@@ -236,7 +236,7 @@ impl World {
                 }
                 self.edge_alive[i] = false;
                 let (a, b) = self.edges[i];
-                Op::Edge(eid(i as u32), nid(a), nid(b), "retired".into())
+                Op::Edge(eid(i as u32), nid(a), nid(b), "flygraph:retired".into())
             }
             K::Acquire => {
                 let mut pick = None;
@@ -350,15 +350,15 @@ const Q_ADDK: &str = "INSERT INTO vocabulary (kind, event_id, version) VALUES (?
 const Q_RETK: &str = "INSERT INTO vocabulary_retirements (kind, event_id, version) VALUES (?1, ?2, 1 + (SELECT version FROM vocabulary_version))";
 const Q_NODE: &str = "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (?1, ?2, ?3, ?4)";
 const Q_EDGE: &str = "INSERT INTO edges (event_id, edge_id, src_node_id, dst_node_id, kind) VALUES (?1, ?2, ?3, ?4, ?5)";
-const Q_LEASE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, ?3, ?4, 'lease', ?5)";
+const Q_LEASE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, ?3, ?4, 'flygraph:lease', ?5)";
 const Q_TOMB: &str =
     "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
-     (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'lease'), \
-     (SELECT holder FROM claims WHERE claim_id = ?2 AND kind = 'lease'), 'retired', \
-     (SELECT expires_at FROM claims WHERE claim_id = ?2 AND kind = 'lease'))";
+     (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), \
+     (SELECT holder FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), 'flygraph:retired', \
+     (SELECT expires_at FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'))";
 const Q_XLEASE: &str =
     "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
-     (SELECT node_id FROM claims WHERE claim_id = ?3 AND kind = 'lease'), ?4, 'lease', ?5)";
+     (SELECT node_id FROM claims WHERE claim_id = ?3 AND kind = 'flygraph:lease'), ?4, 'flygraph:lease', ?5)";
 
 fn ns(t: Instant) -> u32 {
     t.elapsed().as_nanos().min(u32::MAX as u128) as u32
@@ -702,7 +702,11 @@ fn measure_rejects(env: &Env, world: &World, n: usize, out: &mut Out) {
     let mut go = |op: Op| write(&c, w.now, Some(&op), false, &mut seg).unwrap();
     go(Op::AddKind("bench-kind".into()));
     go(Op::Node("bench-dead".into(), "node".into(), None));
-    go(Op::Node("bench-dead".into(), "retired".into(), None));
+    go(Op::Node(
+        "bench-dead".into(),
+        "flygraph:retired".into(),
+        None,
+    ));
     go(Op::Node("bench-live".into(), "node".into(), None));
     go(Op::Node("bench-live2".into(), "node".into(), None));
     go(Op::Acquire(
@@ -728,7 +732,7 @@ fn measure_rejects(env: &Env, world: &World, n: usize, out: &mut Out) {
         "bench-edge".into(),
         "bench-live".into(),
         "bench-live2".into(),
-        "retired".into(),
+        "flygraph:retired".into(),
     ));
     w.now += 1;
     let far = w.now + 1_000_000;
@@ -743,7 +747,7 @@ fn measure_rejects(env: &Env, world: &World, n: usize, out: &mut Out) {
         (
             "retire_kind",
             "rejected: seed kind",
-            Op::RetireKind(s("node")),
+            Op::RetireKind(s("flygraph:retired")),
             "INVARIANT: seed kind is permanently locked",
         ),
         (
@@ -919,7 +923,7 @@ fn measure_open(cfg: Cfg, dir: &str, stamped: &str, out: &mut Out) {
         let t = Instant::now();
         let c = Connection::open(&copy).unwrap();
         pragmas(&c, cfg);
-        assert_eq!(stamp(&c), (0x464C5947, 4));
+        assert_eq!(stamp(&c), (0x464C5947, 5));
         let d = ns(t);
         let _: i64 = c
             .query_row("SELECT recorded_at FROM event_clock", [], |r| r.get(0))
@@ -957,6 +961,9 @@ fn build_history(size: i64) -> (Connection, World) {
     let mut seg = [0u32; 4];
     let mut setup = Vec::new();
     let mut last = 1;
+    for kind in ["node", "link"] {
+        last = write(&c, w.now, Some(&Op::AddKind(kind.into())), false, &mut seg).unwrap();
+    }
     while last < size {
         let k = w.history_kind();
         let op = w.gen(k, &mut setup);

@@ -9,7 +9,7 @@ pub use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x464C_5947;
-const USER_VERSION: i64 = 4;
+const USER_VERSION: i64 = 5;
 const STATEMENT_CACHE: usize = 64;
 const WAL_ATTEMPTS: u32 = 500;
 const WAL_RETRY_PAUSE: Duration = Duration::from_millis(10);
@@ -34,17 +34,17 @@ const INSERT_EDGE: &str = "INSERT INTO edges (event_id, edge_id, src_node_id, ds
      VALUES (?1, ?2, ?3, ?4, ?5)";
 
 const INSERT_LEASE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
-     VALUES (?1, ?2, ?3, ?4, 'lease', ?5)";
+     VALUES (?1, ?2, ?3, ?4, 'flygraph:lease', ?5)";
 
 const INSERT_TOMBSTONE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
      VALUES (?1, ?2, \
-     (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'lease'), \
-     (SELECT holder FROM claims WHERE claim_id = ?2 AND kind = 'lease'), \
-     'retired', \
-     (SELECT expires_at FROM claims WHERE claim_id = ?2 AND kind = 'lease'))";
+     (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), \
+     (SELECT holder FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), \
+     'flygraph:retired', \
+     (SELECT expires_at FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'))";
 
 const INSERT_SUCCESSOR_LEASE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
-     VALUES (?1, ?2, (SELECT node_id FROM claims WHERE claim_id = ?3 AND kind = 'lease'), ?4, 'lease', ?5)";
+     VALUES (?1, ?2, (SELECT node_id FROM claims WHERE claim_id = ?3 AND kind = 'flygraph:lease'), ?4, 'flygraph:lease', ?5)";
 
 const SELECT_VERSION: &str = "SELECT version FROM vocabulary_version";
 
@@ -100,7 +100,7 @@ const SELECT_EVENTS_AFTER: &str = "WITH page AS (SELECT event_id, recorded_at FR
      ORDER BY 1 ASC, 4 DESC";
 
 const WITH_MATCHED_NODES: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
-     FROM nodes GROUP BY node_id HAVING SUM(kind = 'retired') = 0";
+     FROM nodes GROUP BY node_id HAVING SUM(kind = 'flygraph:retired') = 0";
 
 const AND_CARRIES: &str = " AND SUM(kind = ?) > 0";
 

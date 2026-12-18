@@ -42,6 +42,8 @@ impl Drop for TempDir {
 
 fn populate(path: &Path) {
     let mut store = GraphStore::open(path).expect("open");
+    store.add_kind(100, "node").expect("add_kind");
+    store.add_kind(100, "link").expect("add_kind");
     store.add_kind(100, "task").expect("add_kind");
     store.add_kind(100, "draft").expect("add_kind");
     store.retire_kind(100, "draft").expect("retire_kind");
@@ -82,14 +84,29 @@ fn dump(conn: &Connection) -> Vec<String> {
     out
 }
 
-fn aborted(conn: &Connection, sql: &str) -> String {
-    match conn.execute_batch(sql) {
+fn abort_message(sql: &str, outcome: rusqlite::Result<()>) -> String {
+    match outcome {
         Err(rusqlite::Error::SqliteFailure(code, Some(message))) => {
             assert_eq!(code.code, ErrorCode::ConstraintViolation, "{sql}");
             message
         }
         other => panic!("expected ABORT from `{sql}`, got {other:?}"),
     }
+}
+
+fn aborted(conn: &Connection, sql: &str) -> String {
+    abort_message(sql, conn.execute_batch(sql))
+}
+
+fn refused(conn: &Connection, attempts: &[String]) -> Vec<String> {
+    let before = dump(conn);
+    let outcomes: Vec<rusqlite::Result<()>> =
+        attempts.iter().map(|sql| conn.execute_batch(sql)).collect();
+    assert_eq!(dump(conn), before, "a statement left a row behind");
+    let messages = attempts.iter().zip(outcomes);
+    messages
+        .map(|(sql, outcome)| abort_message(sql, outcome))
+        .collect()
 }
 
 fn next_event(conn: &Connection) -> i64 {
@@ -118,23 +135,224 @@ fn update_and_delete_abort_on_every_table() {
     assert_eq!(dump(&conn), before);
 }
 
+fn add_kind_sql(verb: &str, kind: &str, event_id: i64) -> String {
+    format!(
+        "{verb} INTO vocabulary (kind, event_id, version) \
+         VALUES ('{kind}', {event_id}, 1 + (SELECT version FROM vocabulary_version))"
+    )
+}
+
+fn retire_kind_sql(kind: &str, event_id: i64) -> String {
+    format!(
+        "INSERT INTO vocabulary_retirements (kind, event_id, version) \
+         VALUES ('{kind}', {event_id}, 1 + (SELECT version FROM vocabulary_version))"
+    )
+}
+
+const RESERVED_NAMES: [&str; 9] = [
+    "flygraph:",
+    "flygraph:x",
+    "flygraph:retired",
+    "flygraph:lease",
+    "flygraph:node",
+    "flygraph::",
+    "flygraph: x",
+    "flygraph:Flygraph:",
+    "flygraph:%",
+];
+
+fn last_event(conn: &Connection) -> i64 {
+    scalar(conn, "SELECT MAX(event_id) FROM events")
+}
+
 #[test]
 fn seed_kinds_cannot_be_retired() {
     let dir = TempDir::new();
     populate(&dir.db());
     let conn = raw(&dir.db());
+    let locked = "INVARIANT: seed kind is permanently locked";
+    let unknown = "NOT_FOUND: unknown kind";
+    let cases = [
+        ("flygraph:retired", locked),
+        ("flygraph:lease", locked),
+        ("flygraph:", unknown),
+        ("flygraph:x", unknown),
+        ("retired", unknown),
+        ("lease", unknown),
+    ];
+    let attempts = |event_id: i64| -> Vec<String> {
+        let sql = cases
+            .iter()
+            .map(|(kind, _)| retire_kind_sql(kind, event_id));
+        sql.collect()
+    };
+    for event_id in [1, last_event(&conn)] {
+        let messages = refused(&conn, &attempts(event_id));
+        for ((kind, expected), message) in cases.iter().zip(messages) {
+            assert_eq!(message, *expected, "{kind} at event {event_id}");
+        }
+    }
+    let tx = conn.unchecked_transaction().expect("begin");
+    let messages = refused(&tx, &attempts(next_event(&tx)));
+    for ((kind, expected), message) in cases.iter().zip(messages) {
+        assert_eq!(message, *expected, "{kind} at a new event");
+    }
+    assert_eq!(
+        scalar(&tx, "SELECT COUNT(*) FROM vocabulary_retirements"),
+        1
+    );
+    for kind in ["node", "link"] {
+        let event_id = next_event(&tx);
+        tx.execute_batch(&retire_kind_sql(kind, event_id))
+            .expect(kind);
+    }
+    assert_eq!(
+        scalar(&tx, "SELECT COUNT(*) FROM vocabulary_retirements"),
+        3
+    );
+    assert_eq!(
+        scalar(&tx, "SELECT COUNT(*) FROM active_vocabulary"),
+        scalar(&tx, "SELECT COUNT(*) FROM vocabulary") - 3
+    );
+}
+
+fn reserved_inserts(event_ids: &[i64]) -> Vec<String> {
+    let mut attempts = Vec::new();
+    for kind in RESERVED_NAMES {
+        for event_id in event_ids {
+            for verb in ["INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE"] {
+                attempts.push(add_kind_sql(verb, kind, *event_id));
+            }
+        }
+    }
+    attempts
+}
+
+fn reserved_rows(conn: &Connection) -> i64 {
+    scalar(
+        conn,
+        "SELECT COUNT(*) FROM vocabulary WHERE kind GLOB 'flygraph:*'",
+    )
+}
+
+#[test]
+fn reserved_kind_names_cannot_be_inserted() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let conn = raw(&dir.db());
+    let existing = reserved_inserts(&[1, 2, last_event(&conn)]);
+    for (sql, message) in existing.iter().zip(refused(&conn, &existing)) {
+        assert_eq!(message, "INVARIANT: kind name is reserved", "{sql}");
+    }
+    assert_eq!(reserved_rows(&conn), 2);
+    let tx = conn.unchecked_transaction().expect("begin");
+    let appended = reserved_inserts(&[next_event(&tx)]);
+    for (sql, message) in appended.iter().zip(refused(&tx, &appended)) {
+        assert_eq!(message, "INVARIANT: kind name is reserved", "{sql}");
+    }
+    assert_eq!(reserved_rows(&tx), 2);
+}
+
+const NEAR_MISSES: [&str; 13] = [
+    "flygraph",
+    "Flygraph:x",
+    "FLYGRAPH:x",
+    "xflygraph:y",
+    " flygraph:x",
+    "flygraph :x",
+    "flygrap:h",
+    "retired",
+    "lease",
+    "Flygraph:retired",
+    "FLYGRAPH:RETIRED",
+    "Flygraph:lease",
+    "FLYGRAPH:LEASE",
+];
+
+fn insert_near_misses(path: &Path) {
+    let conn = raw(path);
+    let known = scalar(&conn, "SELECT COUNT(*) FROM vocabulary");
+    let tx = conn.unchecked_transaction().expect("begin");
+    for kind in NEAR_MISSES {
+        let event_id = next_event(&tx);
+        tx.execute_batch(&add_kind_sql("INSERT", kind, event_id))
+            .expect(kind);
+    }
+    tx.commit().expect("commit");
+    assert_eq!(
+        scalar(&conn, "SELECT COUNT(*) FROM vocabulary"),
+        known + NEAR_MISSES.len() as i64
+    );
+}
+
+#[test]
+fn near_miss_kind_names_are_not_reserved() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    insert_near_misses(&dir.db());
+    let mut store = GraphStore::open(dir.db()).expect("re-open");
+    let kinds = store.vocabulary().expect("vocabulary").kinds;
+    for kind in NEAR_MISSES {
+        assert!(kinds.iter().any(|known| known == kind), "{kind}");
+        store.retire_kind(100, kind).expect(kind);
+    }
+}
+
+#[test]
+fn near_miss_kinds_neither_retire_nor_lease() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    insert_near_misses(&dir.db());
+    let mut store = GraphStore::open(dir.db()).expect("re-open");
+    for kind in NEAR_MISSES {
+        store
+            .record_node(100, "near", kind, Some("kept"))
+            .expect(kind);
+        store
+            .record_edge(100, kind, "near", "near", kind)
+            .expect(kind);
+    }
+    let all = NEAR_MISSES.len();
+    assert_eq!(store.active_node("near").expect("node").len(), all);
+    assert_eq!(store.edges_from("near").expect("edges").len(), all);
+    let matched = store.nodes_by_kinds(&NEAR_MISSES, &[], 1);
+    assert_eq!(matched.expect("nodes").len(), all);
+    assert_eq!(store.active_lease("near", 100).expect("lease"), None);
+    let unclaimed = store.unclaimed_nodes(&NEAR_MISSES, &[], 100, 1);
+    assert_eq!(unclaimed.expect("unclaimed").len(), all);
+    let conn = raw(&dir.db());
+    let active = "SELECT COUNT(*) FROM active_nodes WHERE node_id = 'near'";
+    assert_eq!(scalar(&conn, active), all as i64);
+    let active = "SELECT COUNT(*) FROM active_edges WHERE src_node_id = 'near'";
+    assert_eq!(scalar(&conn, active), all as i64);
+}
+
+#[test]
+fn claim_rows_take_only_the_reserved_kinds() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let mut store = GraphStore::open(dir.db()).expect("re-open");
+    store.add_kind(100, "lease").expect("add_kind");
+    store.add_kind(100, "retired").expect("add_kind");
+    drop(store);
+    let conn = raw(&dir.db());
     let tx = conn.unchecked_transaction().expect("begin");
     let event_id = next_event(&tx);
-    for kind in ["retired", "node", "link", "lease"] {
+    for kind in ["lease", "retired", "node"] {
         let sql = format!(
-            "INSERT INTO vocabulary_retirements (kind, event_id, version) \
-             VALUES ('{kind}', {event_id}, 1 + (SELECT version FROM vocabulary_version))"
+            "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+             VALUES ({event_id}, '{}', 'b', 'bob', '{kind}', 900)",
+            Uuid::new_v4()
         );
-        assert_eq!(
-            aborted(&tx, &sql),
-            "INVARIANT: seed kind is permanently locked"
-        );
+        let message = aborted(&tx, &sql);
+        assert!(message.starts_with("CHECK constraint failed"), "{message}");
     }
+    let sql = format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{}', 'b', 'bob', 'flygraph:lease', 900)",
+        Uuid::new_v4()
+    );
+    tx.execute_batch(&sql).expect("lease");
 }
 
 #[test]
@@ -164,7 +382,7 @@ fn second_lease_on_a_node_aborts() {
     let tx = conn.unchecked_transaction().expect("begin");
     let sql = format!(
         "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
-         VALUES ({}, '{}', 'a', 'bob', 'lease', 900)",
+         VALUES ({}, '{}', 'a', 'bob', 'flygraph:lease', 900)",
         next_event(&tx),
         Uuid::new_v4()
     );
@@ -197,7 +415,7 @@ fn snapshot(store: &GraphStore) -> (i64, i64, usize, usize, usize) {
     let vocabulary = store.vocabulary().expect("vocabulary");
     assert_eq!(
         vocabulary.kinds,
-        ["task", "lease", "link", "node", "retired"]
+        ["task", "link", "node", "flygraph:lease", "flygraph:retired"]
     );
     let clock = store.last_recorded_at().expect("clock");
     (
@@ -215,21 +433,21 @@ fn reopening_preserves_history_exactly() {
     populate(&dir.db());
     let conn = raw(&dir.db());
     let before = dump(&conn);
-    assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 8);
+    assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 10);
 
     let first = GraphStore::open(dir.db()).expect("re-open");
     let second = GraphStore::open(dir.db()).expect("re-open while open");
     assert_eq!(snapshot(&first), snapshot(&second));
-    assert_eq!(snapshot(&first), (4, 100, 2, 1, 1));
+    assert_eq!(snapshot(&first), (6, 100, 2, 1, 1));
     drop((first, second));
 
     assert_eq!(dump(&conn), before);
-    assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 8);
+    assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 10);
     assert_eq!(
         scalar(&conn, "SELECT COUNT(*) FROM events WHERE event_id = 1"),
         1
     );
-    assert_eq!(scalar(&conn, "SELECT version FROM vocabulary_version"), 4);
+    assert_eq!(scalar(&conn, "SELECT version FROM vocabulary_version"), 6);
 }
 
 #[test]
@@ -242,7 +460,7 @@ fn store_file_is_stamped_and_in_wal_mode() {
         .expect("journal_mode");
     assert_eq!(mode, "wal");
     assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-    assert_eq!(scalar(&conn, "PRAGMA user_version"), 4);
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 5);
 }
 
 #[test]
@@ -254,11 +472,11 @@ fn open_rejects_files_it_did_not_stamp() {
         .expect("foreign schema");
     let past = dir.0.join("past.db");
     raw(&past)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 3")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 4")
         .expect("past stamp");
     let future = dir.0.join("future.db");
     raw(&future)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 5")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 6")
         .expect("future stamp");
     let junk = dir.0.join("junk.db");
     std::fs::write(&junk, [0x5A_u8; 4096]).expect("junk file");
@@ -278,8 +496,34 @@ fn open_rejects_files_it_did_not_stamp() {
 }
 
 #[test]
+fn open_refuses_a_store_of_another_format_and_leaves_it_alone() {
+    let dir = TempDir::new();
+    for user_version in [4, 6] {
+        let path = dir.0.join(format!("format-{user_version}.db"));
+        populate(&path);
+        let stamp = format!("PRAGMA user_version = {user_version}");
+        raw(&path).execute_batch(&stamp).expect("restamp");
+        let bytes = std::fs::read(&path).expect("read store");
+        assert!(bytes.len() > 4096, "a populated store");
+        let error = GraphStore::open(&path).expect_err("must not open");
+        let expected = format!("user_version {user_version},");
+        assert!(
+            matches!(&error, StoreError::Storage(message) if message.contains(&expected)),
+            "{error:?}"
+        );
+        assert!(std::fs::read(&path).expect("read store") == bytes);
+        let conn = raw(&path);
+        assert_eq!(scalar(&conn, "PRAGMA user_version"), user_version);
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 10);
+        assert_eq!(scalar(&conn, "SELECT version FROM vocabulary_version"), 6);
+    }
+}
+
+#[test]
 fn clock_starts_at_zero_and_is_clamped() {
     let mut store = GraphStore::open_in_memory().expect("open");
+    assert_eq!(store.last_recorded_at().expect("clock"), 0);
+    store.add_kind(0, "node").expect("add_kind");
     assert_eq!(store.last_recorded_at().expect("clock"), 0);
     store.record_node(50, "a", "node", None).expect("node");
     assert_eq!(store.last_recorded_at().expect("clock"), 50);
@@ -315,14 +559,14 @@ fn concurrent_first_opens_create_one_store() {
         for store in &stores {
             let vocabulary = store.vocabulary().expect("vocabulary");
             assert_eq!(vocabulary.version, 1);
-            assert_eq!(vocabulary.kinds, ["lease", "link", "node", "retired"]);
+            assert_eq!(vocabulary.kinds, ["flygraph:lease", "flygraph:retired"]);
             assert_eq!(store.last_recorded_at().expect("clock"), 0);
         }
         let conn = raw(&dir.db());
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 1);
-        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM vocabulary"), 4);
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM vocabulary"), 2);
         assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-        assert_eq!(scalar(&conn, "PRAGMA user_version"), 4);
+        assert_eq!(scalar(&conn, "PRAGMA user_version"), 5);
     }
 }
 
@@ -373,12 +617,13 @@ fn concurrent_writers_are_serialized() {
     let dir = TempDir::new();
     let path = dir.db();
     let mut setup = GraphStore::open(&path).expect("open");
+    setup.add_kind(1, "node").expect("add_kind");
     for job in 0..CONTESTED_NODES {
         let node = format!("job{job}");
         setup.record_node(1, &node, "node", None).expect("node");
     }
     drop(setup);
-    let seeded = 1 + CONTESTED_NODES as i64;
+    let seeded = 2 + CONTESTED_NODES as i64;
     let start = Barrier::new(WRITERS);
     let results: Vec<(Vec<i64>, usize)> = std::thread::scope(|scope| {
         let writers: Vec<_> = (0..WRITERS)
