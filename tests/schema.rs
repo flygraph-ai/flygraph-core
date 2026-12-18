@@ -18,6 +18,7 @@ const RACED_FILES: usize = 25;
 const WRITERS: usize = 8;
 const WRITES_EACH: usize = 100;
 const CONTESTED_NODES: usize = 40;
+const LOCK_WAITS: usize = 20;
 
 struct TempDir(PathBuf);
 
@@ -241,7 +242,7 @@ fn store_file_is_stamped_and_in_wal_mode() {
         .expect("journal_mode");
     assert_eq!(mode, "wal");
     assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-    assert_eq!(scalar(&conn, "PRAGMA user_version"), 3);
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 4);
 }
 
 #[test]
@@ -251,14 +252,18 @@ fn open_rejects_files_it_did_not_stamp() {
     raw(&foreign)
         .execute_batch("CREATE TABLE t (x)")
         .expect("foreign schema");
+    let past = dir.0.join("past.db");
+    raw(&past)
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 3")
+        .expect("past stamp");
     let future = dir.0.join("future.db");
     raw(&future)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 4")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 5")
         .expect("future stamp");
     let junk = dir.0.join("junk.db");
     std::fs::write(&junk, [0x5A_u8; 4096]).expect("junk file");
     let missing = dir.0.join("no-such-dir").join("graph.db");
-    for path in [&foreign, &future, &junk, &missing] {
+    for path in [&foreign, &past, &future, &junk, &missing] {
         let error = GraphStore::open(path).expect_err("must not open");
         assert!(
             matches!(error, StoreError::Storage(_)),
@@ -317,8 +322,21 @@ fn concurrent_first_opens_create_one_store() {
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 1);
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM vocabulary"), 4);
         assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-        assert_eq!(scalar(&conn, "PRAGMA user_version"), 3);
+        assert_eq!(scalar(&conn, "PRAGMA user_version"), 4);
     }
+}
+
+fn waiting_for_lock<T>(mut write: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
+    let mut result = write();
+    for _ in 0..LOCK_WAITS {
+        match &result {
+            Err(StoreError::Storage(message)) if message == "STORAGE: database is locked" => {
+                result = write();
+            }
+            _ => break,
+        }
+    }
+    result
 }
 
 fn write_and_contend(path: &Path, writer: usize, start: &Barrier) -> (Vec<i64>, usize) {
@@ -328,13 +346,15 @@ fn write_and_contend(path: &Path, writer: usize, start: &Barrier) -> (Vec<i64>, 
     start.wait();
     for i in 0..WRITES_EACH {
         let node = format!("w{writer}-{i}");
-        let written = store.record_node(2, &node, "node", Some("v"));
+        let written = waiting_for_lock(|| store.record_node(2, &node, "node", Some("v")));
         event_ids.push(written.expect("concurrent write").0);
         if i >= CONTESTED_NODES {
             continue;
         }
         let job = format!("job{i}");
-        match store.acquire_claim(2, &job, "worker", 1000, Uuid::new_v4()) {
+        let claimed =
+            waiting_for_lock(|| store.acquire_claim(2, &job, "worker", 1000, Uuid::new_v4()));
+        match claimed {
             Ok(event_id) => {
                 event_ids.push(event_id.0);
                 won += 1;

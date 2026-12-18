@@ -4,7 +4,7 @@
 This repository is a reusable **Rust library crate (Edition 2024)** implementing a minimal, append-only, event-sourced graph over the **SQLite that `rusqlite` bundles**.
 **Storage is the source of truth.** Never design public structs, traits, or wrappers ahead of `src/schema.sql`.
 
-This file holds rules only. It does not describe the code: read `src/schema.sql` and `src/store.rs` for what the library does, and `tests/flygraph-core.lean` with `tests/flygraph-core-lemmas.lean` for the invariants and why they hold.
+This file holds rules only. It does not describe the code: read `src/schema.sql` and `src/store.rs` for what the library does, and `tests/flygraph-core.lean` for the invariants, the definition of every read, and why they hold.
 
 ---
 
@@ -27,6 +27,7 @@ Keep the layout flat (max 2 directory levels; **no** `utils.rs`, `helpers.rs`, o
 
 | Step | Path | Responsibility |
 |---|---|---|
+| **0** | `tests/flygraph-core.lean`, then `tests/oracle/mod.rs` | Always proofs first. Before any other work, suggest to the owner the definitions and lemmas the change needs; once the files are unlocked, state and prove them in the model, bring the oracle up to the model, and compare the two |
 | **1** | `src/schema.sql` | Storage and everything the database enforces |
 | **2** | `src/store.rs` & `src/lib.rs` | Single `GraphStore` struct over the schema; `src/lib.rs` only re-exports and includes `docs/guide.md` as the crate documentation |
 | **3** | `tests/` | `proptest-state-machine`, schema enforcement, and on-disk idempotent re-open tests |
@@ -35,10 +36,9 @@ Keep the layout flat (max 2 directory levels; **no** `utils.rs`, `helpers.rs`, o
 | Path | EDIT | NOTE |
 |---|---|---|
 |`docs/guide.md`| EDITABLE | The usage guide, shown as the crate's rustdoc. State behaviour only as an asserted example, with a line or two of prose per section; `cargo test` runs the examples and requires every public item to appear in one |
-|`tests/flygraph-core.lean`| READ ONLY | Formal lean proof of graph algebra |
-|`tests/flygraph-core-lemmas.lean`| EDITABLE | Lemmas about the model's `step`. Prove here whatever the schema relies on that the model does not state; compiles only together with the model (Section 6) |
+|`tests/flygraph-core.lean`| READ ONLY | The Lean model: state, `step`, the definition of every read, and every theorem about them. Change it only when the owner unlocks it for the task (Step 0) |
 |`tests/flygraph-core-trace.lean`| EDITABLE | Prints the model's `step` results and reads for comparison with the oracle; compiles only together with the model. Change its output format and the renderer in `tests/differential.rs` together |
-|`tests/oracle/mod.rs`| READ ONLY | oracle implementation of lean proof, do not call from src or modify file |
+|`tests/oracle/mod.rs`| READ ONLY | Rust transcription of the Lean model, writes and reads alike. Do not call it from `src/`; change it only when the owner unlocks it for the task, and only to follow the model |
 
 ---
 
@@ -81,6 +81,11 @@ cargo test
 | **Packaging** | `src/schema.sql` is embedded at compile time and included in `cargo package --list` |
 | **Formatting (`cargo fmt`)** | 100% formatted with zero diff |
 | **Lint & Complexity (`clippy`)** | Zero warnings; `.unwrap()` and `.expect()` banned in `src/`; `cognitive-complexity-threshold = 10` in `clippy.toml` |
-| **Property-Based Suite (`proptest`)** | One generated step strategy drives three comparisons with `tests/oracle/mod.rs`, each checked at every step: `GraphStore::open_in_memory()` (**≥200 cases**); an on-disk `GraphStore` re-opened mid-sequence, comparing stored rows as well as reads (**≥100 cases**); and the Lean model run through `tests/flygraph-core-trace.lean` (**≥50 sequences**). A failing case is appended to a file under `tests/proptest-regressions/` and replayed first on later runs; commit that file with the fix |
+| **Property-Based Suite (`proptest`)** | One generated step strategy drives three comparisons with `tests/oracle/mod.rs`, each checked at every step and covering every read the model defines: `GraphStore::open_in_memory()` (**≥200 cases**); an on-disk `GraphStore` re-opened mid-sequence, comparing stored rows as well as reads (**≥100 cases**); and the Lean model run through `tests/flygraph-core-trace.lean` (**≥50 sequences**). A failing case is appended to a file under `tests/proptest-regressions/` and replayed first on later runs; commit that file with the fix |
 | **Schema & Re-Open Tests** | Direct SQL `UPDATE`/`DELETE`/seed-retirement/clock-rewind/lease-overlap are rejected by the schema; opening the same temp DB file twice preserves exact `events` count and `V.version` |
-| **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output, and so does `cat tests/flygraph-core.lean tests/flygraph-core-lemmas.lean \| lean --stdin`; the lemma file reopens the model's namespace and does not compile on its own. Core Lean only (no Mathlib, no Lake project), no `sorry`, and only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`) |
+| **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output, on the version `lean-toolchain` pins. Core Lean only (no Mathlib, no Lake project), no `sorry`, and only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`) |
+
+---
+
+## 7. Open Follow-Ups
+- **Times before the last event.** `active_claims`, `active_lease` and `unclaimed_nodes` answer an `as_of` earlier than the last event from today's rows, not from history; decide whether to keep, clamp or refuse such times, starting with the Lean model.

@@ -24,6 +24,16 @@ pub fn max_ts(a: Timestamp, b: Timestamp) -> Timestamp {
     if a <= b { b } else { a }
 }
 
+pub fn distinct_ids(ids: &[NodeId]) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = Vec::new();
+    for id in ids {
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
     InvariantViolation(String),
@@ -108,6 +118,25 @@ pub struct GraphState {
     pub nodes: Vec<NodeRow>,
     pub edges: Vec<EdgeRow>,
     pub claims: Vec<ClaimRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    Vocab(VocabRow),
+    Node(NodeRow),
+    Edge(EdgeRow),
+    Claim(ClaimRow),
+}
+
+impl Change {
+    pub fn event_id(&self) -> EventId {
+        match self {
+            Change::Vocab(r) => r.event_id,
+            Change::Node(r) => r.event_id,
+            Change::Edge(r) => r.event_id,
+            Change::Claim(r) => r.event_id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +338,132 @@ impl GraphState {
 
     pub fn node_has_active_claim(&self, nid: &str, t: Timestamp) -> bool {
         self.active_claims(t).iter().any(|c| c.node_id == nid)
+    }
+
+    pub fn carries(&self, nid: &str, k: &str) -> bool {
+        self.active_nodes()
+            .iter()
+            .any(|r| r.node_id == nid && r.kind == k)
+    }
+
+    pub fn matches_kinds(&self, all_of: &[Kind], none_of: &[Kind], nid: &str) -> bool {
+        all_of.iter().all(|k| self.carries(nid, k)) && !none_of.iter().any(|k| self.carries(nid, k))
+    }
+
+    pub fn node_by_id(&self, nid: &str) -> Vec<NodeRow> {
+        self.active_nodes()
+            .into_iter()
+            .filter(|r| r.node_id == nid)
+            .collect()
+    }
+
+    pub fn edge_by_id(&self, eid: &str) -> Option<EdgeRow> {
+        self.active_edges().into_iter().find(|e| e.edge_id == eid)
+    }
+
+    pub fn lease_on(&self, nid: &str, t: Timestamp) -> Option<ClaimRow> {
+        self.active_claims(t).into_iter().find(|c| c.node_id == nid)
+    }
+
+    pub fn nodes_by_kinds(&self, all_of: &[Kind], none_of: &[Kind], limit: usize) -> Vec<NodeRow> {
+        let matching: Vec<NodeId> = self
+            .active_nodes()
+            .iter()
+            .filter(|r| self.matches_kinds(all_of, none_of, &r.node_id))
+            .map(|r| r.node_id.clone())
+            .collect();
+        let ids: Vec<NodeId> = distinct_ids(&matching).into_iter().take(limit).collect();
+        self.active_nodes()
+            .into_iter()
+            .filter(|r| ids.contains(&r.node_id))
+            .collect()
+    }
+
+    pub fn unclaimed_nodes(
+        &self,
+        all_of: &[Kind],
+        none_of: &[Kind],
+        t: Timestamp,
+        limit: usize,
+    ) -> Vec<NodeRow> {
+        let recorded: Vec<NodeId> = self.nodes.iter().rev().map(|r| r.node_id.clone()).collect();
+        distinct_ids(&recorded)
+            .into_iter()
+            .filter(|nid| {
+                self.node_active(nid)
+                    && self.matches_kinds(all_of, none_of, nid)
+                    && !self.node_has_active_claim(nid, t)
+            })
+            .take(limit)
+            .flat_map(|nid| self.node_by_id(&nid))
+            .collect()
+    }
+
+    pub fn edges_from(&self, nid: &str) -> Vec<EdgeRow> {
+        self.active_edges()
+            .into_iter()
+            .filter(|e| e.src_node_id == nid)
+            .collect()
+    }
+
+    pub fn edges_to(&self, nid: &str) -> Vec<EdgeRow> {
+        self.active_edges()
+            .into_iter()
+            .filter(|e| e.dst_node_id == nid)
+            .collect()
+    }
+
+    pub fn recorded_at(&self, eid: EventId) -> Timestamp {
+        self.events
+            .iter()
+            .find(|e| e.event_id == eid)
+            .map(|e| e.recorded_at)
+            .unwrap_or(0)
+    }
+
+    pub fn node_history(&self, nid: &str) -> Vec<(Timestamp, NodeRow)> {
+        self.nodes
+            .iter()
+            .filter(|r| r.node_id == nid)
+            .map(|r| (self.recorded_at(r.event_id), r.clone()))
+            .collect()
+    }
+
+    pub fn claim_history(&self, nid: &str) -> Vec<(Timestamp, ClaimRow)> {
+        self.claims
+            .iter()
+            .filter(|c| c.node_id == nid)
+            .map(|c| (self.recorded_at(c.event_id), c.clone()))
+            .collect()
+    }
+
+    pub fn changes_at(&self, eid: EventId) -> Vec<Change> {
+        let vocab = self.vocab.iter().filter(|r| r.event_id == eid);
+        let nodes = self.nodes.iter().filter(|r| r.event_id == eid);
+        let edges = self.edges.iter().filter(|r| r.event_id == eid);
+        let claims = self.claims.iter().filter(|r| r.event_id == eid);
+        let mut changes: Vec<Change> = vocab
+            .map(|r| Change::Vocab(r.clone()))
+            .chain(nodes.map(|r| Change::Node(r.clone())))
+            .chain(edges.map(|r| Change::Edge(r.clone())))
+            .chain(claims.map(|r| Change::Claim(r.clone())))
+            .collect();
+        changes.reverse();
+        changes
+    }
+
+    pub fn events_after(&self, after: EventId, limit: usize) -> Vec<(Timestamp, Change)> {
+        self.events
+            .iter()
+            .rev()
+            .filter(|e| after < e.event_id)
+            .take(limit)
+            .flat_map(|e| {
+                self.changes_at(e.event_id)
+                    .into_iter()
+                    .map(|c| (e.recorded_at, c))
+            })
+            .collect()
     }
 
     pub fn snapshots(&self) -> Snapshots {
@@ -646,6 +801,39 @@ mod tests {
             expires_at: exp,
             claim_id: cid.into(),
         }
+    }
+
+    fn transfer(old: &str, holder: &str, exp: Timestamp, new: &str) -> WriteOp {
+        WriteOp::TransferClaim {
+            old_claim_id: old.into(),
+            new_holder: holder.into(),
+            new_expires_at: exp,
+            new_claim_id: new.into(),
+        }
+    }
+
+    fn kinds(list: &[&str]) -> Vec<Kind> {
+        list.iter().map(|k| k.to_string()).collect()
+    }
+
+    fn cells(rows: &[NodeRow]) -> Vec<(&str, &str)> {
+        rows.iter()
+            .map(|r| (r.node_id.as_str(), r.kind.as_str()))
+            .collect()
+    }
+
+    fn changed(log: &[(Timestamp, Change)]) -> Vec<(Timestamp, EventId, &str)> {
+        log.iter()
+            .map(|(at, change)| {
+                let kind = match change {
+                    Change::Vocab(r) => r.kind.as_str(),
+                    Change::Node(r) => r.kind.as_str(),
+                    Change::Edge(r) => r.kind.as_str(),
+                    Change::Claim(r) => r.kind.as_str(),
+                };
+                (*at, change.event_id(), kind)
+            })
+            .collect()
     }
 
     #[test]
@@ -1071,5 +1259,148 @@ mod tests {
         assert_eq!(&s.claims[2..], &claims_tail[..]);
         assert_eq!(s.claims.len(), claims_tail.len() + 2);
         assert_eq!(s.events.len(), events_tail.len() + 1);
+    }
+
+    #[test]
+    fn limit_counts_nodes_and_never_splits_one() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("a", K_NODE, None));
+        ok(&mut s, T0, node("b", K_NODE, None));
+        ok(&mut s, T0, node("a", K_LINK, None));
+        assert_eq!(
+            cells(&s.active_nodes()),
+            vec![("a", "link"), ("b", "node"), ("a", "node")]
+        );
+        assert!(s.nodes_by_kinds(&[], &[], 0).is_empty());
+        assert_eq!(
+            cells(&s.nodes_by_kinds(&[], &[], 1)),
+            vec![("a", "link"), ("a", "node")]
+        );
+        assert_eq!(s.nodes_by_kinds(&[], &[], 2), s.active_nodes());
+        assert_eq!(
+            cells(&s.nodes_by_kinds(&kinds(&["node"]), &kinds(&["link"]), 9)),
+            vec![("b", "node")]
+        );
+        assert!(s.unclaimed_nodes(&[], &[], T0, 0).is_empty());
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0, 1)),
+            vec![("a", "link"), ("a", "node")]
+        );
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0, 2)),
+            vec![("a", "link"), ("a", "node"), ("b", "node")]
+        );
+    }
+
+    #[test]
+    fn unclaimed_nodes_are_oldest_first_by_first_recording() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("a", K_NODE, None));
+        ok(&mut s, T0, node("b", K_NODE, None));
+        assert_eq!(
+            cells(&s.nodes_by_kinds(&[], &[], 9)),
+            vec![("b", "node"), ("a", "node")]
+        );
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0, 9)),
+            vec![("a", "node"), ("b", "node")]
+        );
+        ok(&mut s, T0, node("b", K_NODE, Some("updated")));
+        ok(&mut s, T0, node("a", K_NODE, Some("updated")));
+        let unclaimed = s.unclaimed_nodes(&[], &[], T0, 9);
+        assert_eq!(cells(&unclaimed), vec![("a", "node"), ("b", "node")]);
+        assert_eq!(unclaimed[0].event_id, 5);
+        assert_eq!(unclaimed[1].event_id, 4);
+        ok(&mut s, T0, node("b", K_NODE, Some("again")));
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0, 1)),
+            vec![("a", "node")]
+        );
+    }
+
+    #[test]
+    fn unclaimed_nodes_skip_a_node_while_its_lease_is_live() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("a", K_NODE, None));
+        ok(&mut s, T0, node("b", K_NODE, None));
+        ok(&mut s, T0, acquire("a", "alice", T0 + 10, "c1"));
+        assert_eq!(
+            s.lease_on("a", T0 + 9).map(|c| c.claim_id),
+            Some("c1".into())
+        );
+        assert_eq!(s.lease_on("a", T0 + 10), None);
+        assert_eq!(s.lease_on("b", T0), None);
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0 + 9, 1)),
+            vec![("b", "node")]
+        );
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0 + 10, 1)),
+            vec![("a", "node")]
+        );
+    }
+
+    #[test]
+    fn retired_node_does_not_use_up_a_place_in_the_limit() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("a", K_NODE, None));
+        ok(&mut s, T0, node("b", K_NODE, None));
+        ok(&mut s, T0, node("a", K_RETIRED, None));
+        assert!(s.matches_kinds(&[], &[], "a"));
+        assert!(s.node_by_id("a").is_empty());
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0, 1)),
+            vec![("b", "node")]
+        );
+        assert_eq!(cells(&s.nodes_by_kinds(&[], &[], 1)), vec![("b", "node")]);
+        assert_eq!(s.node_history("a").len(), 2);
+    }
+
+    #[test]
+    fn transfer_rows_are_lease_first_in_history_and_tombstone_first_in_the_log() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0, node("n1", K_NODE, None));
+        ok(&mut s, T0 + 1, acquire("n1", "alice", T0 + 100, "c1"));
+        let eid = ok(&mut s, T0 + 2, transfer("c1", "bob", T0 + 200, "c2"));
+        let history = s.claim_history("n1");
+        let rows: Vec<(Timestamp, &str, &str)> = history
+            .iter()
+            .map(|(at, c)| (*at, c.claim_id.as_str(), c.kind.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (T0 + 2, "c2", "lease"),
+                (T0 + 2, "c1", "retired"),
+                (T0 + 1, "c1", "lease"),
+            ]
+        );
+        let log = s.events_after(eid - 1, 9);
+        assert_eq!(
+            changed(&log),
+            vec![(T0 + 2, eid, "retired"), (T0 + 2, eid, "lease")]
+        );
+        assert!(s.claim_history("n2").is_empty());
+    }
+
+    #[test]
+    fn events_after_limit_counts_events_not_rows() {
+        let mut s = GraphState::init(T0);
+        ok(&mut s, T0 + 5, node("n1", K_NODE, None));
+        assert!(s.events_after(0, 0).is_empty());
+        assert_eq!(
+            changed(&s.events_after(0, 1)),
+            vec![
+                (T0, 1, "retired"),
+                (T0, 1, "node"),
+                (T0, 1, "link"),
+                (T0, 1, "lease"),
+            ]
+        );
+        assert_eq!(s.events_after(0, 2).len(), 5);
+        assert_eq!(changed(&s.events_after(1, 9)), vec![(T0 + 5, 2, "node")]);
+        assert!(s.events_after(2, 9).is_empty());
+        assert_eq!(s.recorded_at(2), T0 + 5);
+        assert_eq!(s.recorded_at(99), 0);
     }
 }

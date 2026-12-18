@@ -9,7 +9,8 @@ pub use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x464C_5947;
-const USER_VERSION: i64 = 3;
+const USER_VERSION: i64 = 4;
+const STATEMENT_CACHE: usize = 64;
 const WAL_ATTEMPTS: u32 = 500;
 const WAL_RETRY_PAUSE: Duration = Duration::from_millis(10);
 
@@ -59,6 +60,64 @@ const SELECT_CLAIMS: &str = "SELECT event_id, claim_id, node_id, holder, kind, e
      FROM unretired_leases WHERE expires_at > ?1 ORDER BY event_id DESC";
 
 const SELECT_CLOCK: &str = "SELECT recorded_at FROM event_clock";
+
+const SELECT_NODE: &str = "SELECT event_id, node_id, kind, value FROM active_nodes \
+     WHERE node_id = ?1 ORDER BY event_id DESC";
+
+const SELECT_EDGE: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, kind \
+     FROM active_edges WHERE edge_id = ?1";
+
+const SELECT_LEASE: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
+     FROM unretired_leases WHERE node_id = ?1 AND expires_at > ?2 \
+     ORDER BY event_id DESC LIMIT 1";
+
+const SELECT_EDGES_FROM: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, kind \
+     FROM active_edges WHERE src_node_id = ?1 ORDER BY event_id DESC";
+
+const SELECT_EDGES_TO: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, kind \
+     FROM active_edges WHERE dst_node_id = ?1 ORDER BY event_id DESC";
+
+const SELECT_NODE_HISTORY: &str = "SELECT n.event_id, n.node_id, n.kind, n.value, x.recorded_at \
+     FROM nodes n JOIN events x ON x.event_id = n.event_id \
+     WHERE n.node_id = ?1 ORDER BY n.event_id DESC";
+
+const SELECT_CLAIM_HISTORY: &str = "SELECT c.event_id, c.claim_id, c.node_id, c.holder, c.kind, c.expires_at, x.recorded_at \
+     FROM claims c JOIN events x ON x.event_id = c.event_id \
+     WHERE c.node_id = ?1 ORDER BY c.event_id DESC, c.kind ASC";
+
+const SELECT_EVENTS_AFTER: &str = "WITH page AS (SELECT event_id, recorded_at FROM events \
+     WHERE event_id > ?1 ORDER BY event_id ASC LIMIT ?2) \
+     SELECT p.event_id, p.recorded_at, 'vocabulary', r.kind, NULL, NULL, NULL, r.version \
+     FROM page p JOIN vocabulary r ON r.event_id = p.event_id \
+     UNION ALL SELECT p.event_id, p.recorded_at, 'vocabulary_retirements', r.kind, NULL, NULL, NULL, r.version \
+     FROM page p JOIN vocabulary_retirements r ON r.event_id = p.event_id \
+     UNION ALL SELECT p.event_id, p.recorded_at, 'nodes', r.kind, r.node_id, r.value, NULL, NULL \
+     FROM page p JOIN nodes r ON r.event_id = p.event_id \
+     UNION ALL SELECT p.event_id, p.recorded_at, 'edges', r.kind, r.edge_id, r.src_node_id, r.dst_node_id, NULL \
+     FROM page p JOIN edges r ON r.event_id = p.event_id \
+     UNION ALL SELECT p.event_id, p.recorded_at, 'claims', r.kind, r.claim_id, r.node_id, r.holder, r.expires_at \
+     FROM page p JOIN claims r ON r.event_id = p.event_id \
+     ORDER BY 1 ASC, 4 DESC";
+
+const WITH_MATCHED_NODES: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
+     FROM nodes GROUP BY node_id HAVING SUM(kind = 'retired') = 0";
+
+const AND_CARRIES: &str = " AND SUM(kind = ?) > 0";
+
+const AND_LACKS: &str = " AND SUM(kind = ?) = 0";
+
+const AND_UNCLAIMED: &str = " AND NOT EXISTS (SELECT 1 FROM unretired_leases \
+     WHERE node_id = nodes.node_id AND expires_at > ?)";
+
+const NEWEST_FIRST: &str = " ORDER BY newest DESC LIMIT ?) \
+     SELECT n.event_id, n.node_id, n.kind, n.value \
+     FROM matched m JOIN active_nodes n ON n.node_id = m.node_id \
+     ORDER BY n.event_id DESC";
+
+const OLDEST_FIRST: &str = " ORDER BY first ASC LIMIT ?) \
+     SELECT n.event_id, n.node_id, n.kind, n.value \
+     FROM matched m JOIN active_nodes n ON n.node_id = m.node_id \
+     ORDER BY m.first ASC, n.event_id DESC";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventId(pub i64);
@@ -117,6 +176,29 @@ pub struct ClaimRow {
     pub expires_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindRow {
+    pub event_id: EventId,
+    pub kind: String,
+    pub version: i64,
+    pub retired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Kind(KindRow),
+    Node(NodeRow),
+    Edge(EdgeRow),
+    Claim(ClaimRow),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded<T> {
+    pub event_id: EventId,
+    pub recorded_at: i64,
+    pub row: T,
+}
+
 #[derive(Debug)]
 pub struct GraphStore {
     conn: Connection,
@@ -150,6 +232,7 @@ impl GraphStore {
             }
             tx.commit().map_err(fail)?;
         }
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         Ok(Self { conn })
     }
 
@@ -257,39 +340,15 @@ impl GraphStore {
     }
 
     pub fn active_nodes(&self) -> Result<Vec<NodeRow>, StoreError> {
-        select(&self.conn, SELECT_NODES, &[], |row| {
-            Ok(NodeRow {
-                event_id: EventId(row.get(0)?),
-                node_id: row.get(1)?,
-                kind: row.get(2)?,
-                value: row.get(3)?,
-            })
-        })
+        select(&self.conn, SELECT_NODES, &[], node_row)
     }
 
     pub fn active_edges(&self) -> Result<Vec<EdgeRow>, StoreError> {
-        select(&self.conn, SELECT_EDGES, &[], |row| {
-            Ok(EdgeRow {
-                event_id: EventId(row.get(0)?),
-                edge_id: row.get(1)?,
-                src_node_id: row.get(2)?,
-                dst_node_id: row.get(3)?,
-                kind: row.get(4)?,
-            })
-        })
+        select(&self.conn, SELECT_EDGES, &[], edge_row)
     }
 
     pub fn active_claims(&self, as_of: i64) -> Result<Vec<ClaimRow>, StoreError> {
-        select(&self.conn, SELECT_CLAIMS, &[&as_of], |row| {
-            Ok(ClaimRow {
-                event_id: EventId(row.get(0)?),
-                claim_id: claim_id(row, 1)?,
-                node_id: row.get(2)?,
-                holder: row.get(3)?,
-                kind: row.get(4)?,
-                expires_at: row.get(5)?,
-            })
-        })
+        select(&self.conn, SELECT_CLAIMS, &[&as_of], claim_row)
     }
 
     pub fn last_recorded_at(&self) -> Result<i64, StoreError> {
@@ -297,6 +356,90 @@ impl GraphStore {
             .prepare_cached(SELECT_CLOCK)
             .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
             .map_err(fail)
+    }
+
+    pub fn active_node(&self, node_id: &str) -> Result<Vec<NodeRow>, StoreError> {
+        select(&self.conn, SELECT_NODE, &[&node_id], node_row)
+    }
+
+    pub fn active_edge(&self, edge_id: &str) -> Result<Option<EdgeRow>, StoreError> {
+        select(&self.conn, SELECT_EDGE, &[&edge_id], edge_row).map(|mut rows| rows.pop())
+    }
+
+    pub fn active_lease(&self, node_id: &str, as_of: i64) -> Result<Option<ClaimRow>, StoreError> {
+        select(&self.conn, SELECT_LEASE, &[&node_id, &as_of], claim_row).map(|mut rows| rows.pop())
+    }
+
+    pub fn nodes_by_kinds(
+        &self,
+        all_of: &[&str],
+        none_of: &[&str],
+        limit: u32,
+    ) -> Result<Vec<NodeRow>, StoreError> {
+        let sql = [
+            WITH_MATCHED_NODES,
+            &AND_CARRIES.repeat(all_of.len()),
+            &AND_LACKS.repeat(none_of.len()),
+            NEWEST_FIRST,
+        ]
+        .concat();
+        let mut params = kind_params(all_of, none_of);
+        params.push(&limit);
+        select(&self.conn, &sql, &params, node_row)
+    }
+
+    pub fn unclaimed_nodes(
+        &self,
+        all_of: &[&str],
+        none_of: &[&str],
+        as_of: i64,
+        limit: u32,
+    ) -> Result<Vec<NodeRow>, StoreError> {
+        let sql = [
+            WITH_MATCHED_NODES,
+            &AND_CARRIES.repeat(all_of.len()),
+            &AND_LACKS.repeat(none_of.len()),
+            AND_UNCLAIMED,
+            OLDEST_FIRST,
+        ]
+        .concat();
+        let mut params = kind_params(all_of, none_of);
+        params.push(&as_of);
+        params.push(&limit);
+        select(&self.conn, &sql, &params, node_row)
+    }
+
+    pub fn edges_from(&self, node_id: &str) -> Result<Vec<EdgeRow>, StoreError> {
+        select(&self.conn, SELECT_EDGES_FROM, &[&node_id], edge_row)
+    }
+
+    pub fn edges_to(&self, node_id: &str) -> Result<Vec<EdgeRow>, StoreError> {
+        select(&self.conn, SELECT_EDGES_TO, &[&node_id], edge_row)
+    }
+
+    pub fn node_history(&self, node_id: &str) -> Result<Vec<Recorded<NodeRow>>, StoreError> {
+        select(&self.conn, SELECT_NODE_HISTORY, &[&node_id], |row| {
+            recorded(row, 4, node_row)
+        })
+    }
+
+    pub fn claim_history(&self, node_id: &str) -> Result<Vec<Recorded<ClaimRow>>, StoreError> {
+        select(&self.conn, SELECT_CLAIM_HISTORY, &[&node_id], |row| {
+            recorded(row, 6, claim_row)
+        })
+    }
+
+    pub fn events_after(
+        &self,
+        after: EventId,
+        limit: u32,
+    ) -> Result<Vec<Recorded<Change>>, StoreError> {
+        select(
+            &self.conn,
+            SELECT_EVENTS_AFTER,
+            &[&after.0, &limit],
+            |row| recorded(row, 1, change),
+        )
     }
 
     fn append(
@@ -363,6 +506,91 @@ fn select<T>(
     let mut statement = conn.prepare_cached(sql).map_err(fail)?;
     let rows = statement.query_map(params, map).map_err(fail)?;
     rows.collect::<rusqlite::Result<Vec<T>>>().map_err(fail)
+}
+
+fn kind_params<'a>(all_of: &'a [&'a str], none_of: &'a [&'a str]) -> Vec<&'a dyn ToSql> {
+    all_of
+        .iter()
+        .chain(none_of)
+        .map(|kind| kind as &dyn ToSql)
+        .collect()
+}
+
+fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeRow> {
+    Ok(NodeRow {
+        event_id: EventId(row.get(0)?),
+        node_id: row.get(1)?,
+        kind: row.get(2)?,
+        value: row.get(3)?,
+    })
+}
+
+fn edge_row(row: &Row<'_>) -> rusqlite::Result<EdgeRow> {
+    Ok(EdgeRow {
+        event_id: EventId(row.get(0)?),
+        edge_id: row.get(1)?,
+        src_node_id: row.get(2)?,
+        dst_node_id: row.get(3)?,
+        kind: row.get(4)?,
+    })
+}
+
+fn claim_row(row: &Row<'_>) -> rusqlite::Result<ClaimRow> {
+    Ok(ClaimRow {
+        event_id: EventId(row.get(0)?),
+        claim_id: claim_id(row, 1)?,
+        node_id: row.get(2)?,
+        holder: row.get(3)?,
+        kind: row.get(4)?,
+        expires_at: row.get(5)?,
+    })
+}
+
+fn recorded<T>(
+    row: &Row<'_>,
+    recorded_at: usize,
+    map: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Recorded<T>> {
+    Ok(Recorded {
+        event_id: EventId(row.get(0)?),
+        recorded_at: row.get(recorded_at)?,
+        row: map(row)?,
+    })
+}
+
+fn change(row: &Row<'_>) -> rusqlite::Result<Change> {
+    let event_id = EventId(row.get(0)?);
+    let table: String = row.get(2)?;
+    let kind = row.get(3)?;
+    Ok(match table.as_str() {
+        "vocabulary" | "vocabulary_retirements" => Change::Kind(KindRow {
+            event_id,
+            kind,
+            version: row.get(7)?,
+            retired: table == "vocabulary_retirements",
+        }),
+        "nodes" => Change::Node(NodeRow {
+            event_id,
+            node_id: row.get(4)?,
+            kind,
+            value: row.get(5)?,
+        }),
+        "edges" => Change::Edge(EdgeRow {
+            event_id,
+            edge_id: row.get(4)?,
+            src_node_id: row.get(5)?,
+            dst_node_id: row.get(6)?,
+            kind,
+        }),
+        _ => Change::Claim(ClaimRow {
+            event_id,
+            claim_id: claim_id(row, 4)?,
+            node_id: row.get(5)?,
+            holder: row.get(6)?,
+            kind,
+            expires_at: row.get(7)?,
+        }),
+    })
 }
 
 fn claim_id(row: &Row<'_>, index: usize) -> rusqlite::Result<Uuid> {

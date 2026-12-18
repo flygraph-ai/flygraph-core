@@ -8,8 +8,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use flygraph_core::{ClaimRow, EdgeRow, EventId, GraphStore, NodeRow, StoreError, Uuid};
-use oracle::{GraphState, VocabAction, WriteOp};
+use flygraph_core::{
+    Change, ClaimRow, EdgeRow, EventId, GraphStore, NodeRow, Recorded, StoreError, Uuid,
+};
+use oracle::{GraphState, VocabAction, WriteOp, distinct_ids};
 use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::strategy::ValueTree;
@@ -33,6 +35,15 @@ const VOCAB_KINDS: [&str; 7] = ["task", "note", "tag", "node", "link", "lease", 
 const ROW_KINDS: [&str; 10] = [
     "node", "node", "node", "link", "link", "retired", "lease", "task", "note", "tag",
 ];
+const QUERIED_NODES: [&str; 6] = ["n1", "n2", "n3", "n4", "n5", "ghost"];
+const QUERIED_EDGES: [&str; 4] = ["e1", "e2", "e3", "ghost"];
+const REQUIRED_KINDS: [&str; 10] = [
+    "node", "node", "node", "link", "link", "lease", "task", "note", "tag", "ghost",
+];
+const EXCLUDED_KINDS: [&str; 9] = [
+    "node", "link", "link", "lease", "task", "note", "tag", "retired", "ghost",
+];
+const LIMITS: [u32; 6] = [0, 1, 1, 2, 3, u32::MAX];
 
 #[derive(Clone, Debug)]
 struct SeedFile;
@@ -89,11 +100,35 @@ impl FailurePersistence for SeedFile {
 }
 
 #[derive(Clone, Debug)]
+struct Query {
+    node: String,
+    edge: String,
+    all_of: Vec<String>,
+    none_of: Vec<String>,
+    limit: u32,
+    after: i64,
+}
+
+impl Query {
+    fn first() -> Self {
+        Query {
+            node: "n1".to_string(),
+            edge: "e1".to_string(),
+            all_of: Vec::new(),
+            none_of: Vec::new(),
+            limit: u32::MAX,
+            after: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct Step {
     reopen: bool,
     dt: i64,
     op: WriteOp,
     probe: i64,
+    query: Query,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +137,7 @@ struct Applied {
     now: i64,
     op: WriteOp,
     probe: i64,
+    query: Query,
     expected: Result<i64, oracle::StoreError>,
 }
 
@@ -150,6 +186,28 @@ fn any_edge() -> impl Strategy<Value = WriteOp> {
     )
 }
 
+fn live_edge(graph: &GraphState) -> BoxedStrategy<WriteOp> {
+    let rows = graph.active_nodes();
+    let live = distinct_ids(&rows.into_iter().map(|row| row.node_id).collect::<Vec<_>>());
+    let kinds = graph.active_vocabulary();
+    if live.is_empty() {
+        return any_edge().boxed();
+    }
+    (
+        text(&EDGES),
+        select(live.clone()),
+        select(live),
+        select(kinds),
+    )
+        .prop_map(|(edge_id, src, dst, kind)| WriteOp::RecordEdge {
+            edge_id,
+            src,
+            dst,
+            kind,
+        })
+        .boxed()
+}
+
 fn edge_retirement(graph: &GraphState) -> BoxedStrategy<WriteOp> {
     if graph.edges.is_empty() {
         return any_edge().boxed();
@@ -180,12 +238,19 @@ fn graph_ops(graph: &GraphState) -> impl Strategy<Value = WriteOp> + use<> {
             value,
         }
     });
-    prop_oneof![5 => node, 3 => any_edge(), 1 => edge_retirement(graph)]
+    prop_oneof![
+        6 => node,
+        2 => any_edge(),
+        3 => live_edge(graph),
+        1 => edge_retirement(graph)
+    ]
 }
 
 fn claim_ops(graph: &GraphState) -> impl Strategy<Value = WriteOp> + use<> {
     let ttl = -1i64..=12;
-    let acquire = (text(&NODES), text(&HOLDERS), ttl.clone(), claim_id(graph)).prop_map(
+    let claimed = graph.claims.iter().map(|c| c.node_id.clone()).collect();
+    let node = prop_oneof![text(&NODES), known_or(claimed, &NODES)];
+    let acquire = (node, text(&HOLDERS), ttl.clone(), claim_id(graph)).prop_map(
         |(node_id, holder, expires_at, claim_id)| WriteOp::AcquireClaim {
             node_id,
             holder,
@@ -205,6 +270,45 @@ fn claim_ops(graph: &GraphState) -> impl Strategy<Value = WriteOp> + use<> {
     prop_oneof![4 => acquire, 1 => retire, 2 => transfer]
 }
 
+fn known_or(known: Vec<String>, pool: &'static [&'static str]) -> BoxedStrategy<String> {
+    if known.is_empty() {
+        return text(pool).boxed();
+    }
+    prop_oneof![2 => select(known), 1 => text(pool)].boxed()
+}
+
+fn queries(graph: &GraphState) -> impl Strategy<Value = Query> + use<> {
+    let claimed = graph.claims.iter().map(|c| c.node_id.clone()).collect();
+    let linked = graph.edges.iter().map(|e| e.edge_id.clone()).collect();
+    let endpoints = graph
+        .edges
+        .iter()
+        .flat_map(|e| [e.src_node_id.clone(), e.dst_node_id.clone()])
+        .collect();
+    let node = prop_oneof![
+        known_or(claimed, &QUERIED_NODES),
+        known_or(endpoints, &QUERIED_NODES)
+    ];
+    let kinds = |pool| proptest::collection::vec(text(pool), 0..=2);
+    let after = prop_oneof![1 => Just(0i64), 4 => 0..=graph.last_event_id() + 1];
+    (
+        node,
+        known_or(linked, &QUERIED_EDGES),
+        kinds(&REQUIRED_KINDS),
+        kinds(&EXCLUDED_KINDS),
+        select(&LIMITS[..]),
+        after,
+    )
+        .prop_map(|(node, edge, all_of, none_of, limit, after)| Query {
+            node,
+            edge,
+            all_of,
+            none_of,
+            limit,
+            after,
+        })
+}
+
 impl ReferenceStateMachine for Model {
     type State = Model;
     type Transition = Step;
@@ -219,13 +323,15 @@ impl ReferenceStateMachine for Model {
 
     fn transitions(model: &Model) -> BoxedStrategy<Step> {
         let graph = &model.graph;
-        let op = prop_oneof![3 => vocabulary_ops(), 9 => graph_ops(graph), 7 => claim_ops(graph)];
-        (proptest::bool::weighted(0.15), -3i64..=5, op, -6i64..=14)
-            .prop_map(|(reopen, dt, op, probe)| Step {
+        let op = prop_oneof![4 => vocabulary_ops(), 12 => graph_ops(graph), 9 => claim_ops(graph)];
+        let reopen = proptest::bool::weighted(0.15);
+        (reopen, -3i64..=5, op, -6i64..=14, queries(graph))
+            .prop_map(|(reopen, dt, op, probe, query)| Step {
                 reopen,
                 dt,
                 op,
                 probe,
+                query,
             })
             .boxed()
     }
@@ -243,6 +349,7 @@ impl ReferenceStateMachine for Model {
             now,
             op,
             probe: step.probe,
+            query: step.query.clone(),
             expected,
         });
         model
@@ -330,6 +437,38 @@ fn as_oracle_claim(row: &ClaimRow) -> oracle::ClaimRow {
     }
 }
 
+fn as_oracle_change(change: &Change) -> oracle::Change {
+    match change {
+        Change::Kind(row) => oracle::Change::Vocab(oracle::VocabRow {
+            event_id: row.event_id.0,
+            kind: row.kind.clone(),
+            action: if row.retired {
+                VocabAction::Retire
+            } else {
+                VocabAction::Add
+            },
+            version: row.version as u64,
+        }),
+        Change::Node(row) => oracle::Change::Node(as_oracle_node(row)),
+        Change::Edge(row) => oracle::Change::Edge(as_oracle_edge(row)),
+        Change::Claim(row) => oracle::Change::Claim(as_oracle_claim(row)),
+    }
+}
+
+fn timed<T, R>(
+    rows: &[Recorded<T>],
+    convert: impl Fn(&T) -> R,
+    event_id: impl Fn(&R) -> i64,
+) -> Vec<(i64, R)> {
+    rows.iter()
+        .map(|recorded| {
+            let row = convert(&recorded.row);
+            assert_eq!(recorded.event_id.0, event_id(&row));
+            (recorded.recorded_at, row)
+        })
+        .collect()
+}
+
 fn distinct<T: Ord>(mut items: Vec<T>) -> bool {
     let len = items.len();
     items.sort();
@@ -404,6 +543,81 @@ fn check_graph(nodes: &[NodeRow], edges: &[EdgeRow]) {
     }
 }
 
+fn check_by_id(store: &GraphStore, graph: &GraphState, query: &Query) {
+    let node = query.node.as_str();
+    let rows = store.active_node(node).expect("active_node");
+    let rows: Vec<_> = rows.iter().map(as_oracle_node).collect();
+    assert_eq!(rows, graph.node_by_id(node), "active_node {query:?}");
+    let edge = store.active_edge(&query.edge).expect("active_edge");
+    let edge = edge.as_ref().map(as_oracle_edge);
+    assert_eq!(edge, graph.edge_by_id(&query.edge), "active_edge {query:?}");
+    let from = store.edges_from(node).expect("edges_from");
+    let from: Vec<_> = from.iter().map(as_oracle_edge).collect();
+    assert_eq!(from, graph.edges_from(node), "edges_from {query:?}");
+    let to = store.edges_to(node).expect("edges_to");
+    let to: Vec<_> = to.iter().map(as_oracle_edge).collect();
+    assert_eq!(to, graph.edges_to(node), "edges_to {query:?}");
+}
+
+fn check_history(store: &GraphStore, graph: &GraphState, query: &Query) {
+    let node = query.node.as_str();
+    let rows = store.node_history(node).expect("node_history");
+    let rows = timed(&rows, as_oracle_node, |row| row.event_id);
+    assert_eq!(rows, graph.node_history(node), "node_history {query:?}");
+    let claims = store.claim_history(node).expect("claim_history");
+    let claims = timed(&claims, as_oracle_claim, |row| row.event_id);
+    assert_eq!(claims, graph.claim_history(node), "claim_history {query:?}");
+    let log = store.events_after(EventId(query.after), query.limit);
+    let log = timed(&log.expect("events_after"), as_oracle_change, |change| {
+        change.event_id()
+    });
+    let expected = graph.events_after(query.after, query.limit as usize);
+    assert_eq!(log, expected, "events_after {query:?}");
+}
+
+fn kinds(list: &[String]) -> Vec<&str> {
+    list.iter().map(String::as_str).collect()
+}
+
+fn check_by_kinds(store: &GraphStore, graph: &GraphState, query: &Query) {
+    let (all_of, none_of) = (kinds(&query.all_of), kinds(&query.none_of));
+    let rows = store.nodes_by_kinds(&all_of, &none_of, query.limit);
+    let rows: Vec<_> = rows
+        .expect("nodes_by_kinds")
+        .iter()
+        .map(as_oracle_node)
+        .collect();
+    let expected = graph.nodes_by_kinds(&query.all_of, &query.none_of, query.limit as usize);
+    assert_eq!(rows, expected, "nodes_by_kinds {query:?}");
+}
+
+fn check_query_as_of(store: &GraphStore, graph: &GraphState, query: &Query, as_of: i64) {
+    let node = query.node.as_str();
+    let lease = store.active_lease(node, as_of).expect("active_lease");
+    let lease = lease.as_ref().map(as_oracle_claim);
+    let expected = graph.lease_on(node, as_of);
+    assert_eq!(lease, expected, "active_lease as_of {as_of} {query:?}");
+    let (all_of, none_of) = (kinds(&query.all_of), kinds(&query.none_of));
+    let rows = store.unclaimed_nodes(&all_of, &none_of, as_of, query.limit);
+    let rows: Vec<_> = rows
+        .expect("unclaimed_nodes")
+        .iter()
+        .map(as_oracle_node)
+        .collect();
+    let limit = query.limit as usize;
+    let expected = graph.unclaimed_nodes(&query.all_of, &query.none_of, as_of, limit);
+    assert_eq!(rows, expected, "unclaimed_nodes as_of {as_of} {query:?}");
+}
+
+fn check_query(store: &GraphStore, graph: &GraphState, query: &Query, probe: i64) {
+    check_by_id(store, graph, query);
+    check_history(store, graph, query);
+    check_by_kinds(store, graph, query);
+    let clock = graph.last_recorded_at();
+    check_query_as_of(store, graph, query, clock);
+    check_query_as_of(store, graph, query, clock + probe);
+}
+
 fn apply_step(store: &mut GraphStore, model: &Model) {
     let applied = model.last.as_ref().expect("the model applied this step");
     let before = clock_and_version(store);
@@ -422,6 +636,9 @@ fn check_store(store: &GraphStore, model: &Model) {
     let probe = model.last.as_ref().map_or(0, |applied| applied.probe);
     check_claims_as_of(store, graph, clock);
     check_claims_as_of(store, graph, clock + probe);
+    let first = Query::first();
+    let query = model.last.as_ref().map_or(&first, |applied| &applied.query);
+    check_query(store, graph, query, probe);
 }
 
 struct StoreUnderTest;
@@ -681,7 +898,99 @@ fn render_claim(row: &oracle::ClaimRow) -> String {
     )
 }
 
-fn render_reads(graph: &GraphState, probe: i64, out: &mut Vec<String>) {
+fn lean_list(items: &[String]) -> String {
+    let items: Vec<String> = items.iter().map(|item| lean_text(item)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn lean_query(query: &Query) -> String {
+    format!(
+        "{{ node := {}, edge := {}, allOf := {}, noneOf := {}, limit := {}, after := {} }}",
+        lean_text(&query.node),
+        lean_text(&query.edge),
+        lean_list(&query.all_of),
+        lean_list(&query.none_of),
+        query.limit,
+        query.after
+    )
+}
+
+fn render_vocab(row: &oracle::VocabRow) -> String {
+    let action = match row.action {
+        VocabAction::Add => "add",
+        VocabAction::Retire => "retire",
+    };
+    format!(
+        "vocab {} {} {action} {}",
+        row.event_id, row.kind, row.version
+    )
+}
+
+fn render_change(change: &oracle::Change) -> String {
+    match change {
+        oracle::Change::Vocab(row) => render_vocab(row),
+        oracle::Change::Node(row) => render_node(row),
+        oracle::Change::Edge(row) => render_edge(row),
+        oracle::Change::Claim(row) => render_claim(row),
+    }
+}
+
+fn render_found<T>(found: Option<T>, render: impl Fn(&T) -> String) -> String {
+    found.map_or("none".to_string(), |row| render(&row))
+}
+
+fn tagged<T>(tag: &str, rows: Vec<T>, render: impl Fn(&T) -> String) -> Vec<String> {
+    rows.iter()
+        .map(|row| format!("{tag} {}", render(row)))
+        .collect()
+}
+
+fn render_query_at(graph: &GraphState, query: &Query, as_of: i64, out: &mut Vec<String>) {
+    let limit = query.limit as usize;
+    let lease = graph.lease_on(&query.node, as_of);
+    out.push(format!(
+        "lease-on {as_of} {}",
+        render_found(lease, render_claim)
+    ));
+    let unclaimed = graph.unclaimed_nodes(&query.all_of, &query.none_of, as_of, limit);
+    out.extend(tagged(
+        &format!("unclaimed-nodes {as_of}"),
+        unclaimed,
+        render_node,
+    ));
+}
+
+fn render_query(graph: &GraphState, probe: i64, query: &Query, out: &mut Vec<String>) {
+    let node = query.node.as_str();
+    let limit = query.limit as usize;
+    let edge = graph.edge_by_id(&query.edge);
+    let matching = graph.nodes_by_kinds(&query.all_of, &query.none_of, limit);
+    out.extend(tagged("node-by-id", graph.node_by_id(node), render_node));
+    out.push(format!("edge-by-id {}", render_found(edge, render_edge)));
+    out.extend(tagged("nodes-by-kinds", matching, render_node));
+    out.extend(tagged("edges-from", graph.edges_from(node), render_edge));
+    out.extend(tagged("edges-to", graph.edges_to(node), render_edge));
+    out.extend(tagged(
+        "node-history",
+        graph.node_history(node),
+        |(at, row)| format!("{at} {}", render_node(row)),
+    ));
+    out.extend(tagged(
+        "claim-history",
+        graph.claim_history(node),
+        |(at, row)| format!("{at} {}", render_claim(row)),
+    ));
+    out.extend(tagged(
+        "events-after",
+        graph.events_after(query.after, limit),
+        |(at, change)| format!("{at} {}", render_change(change)),
+    ));
+    let clock = graph.last_recorded_at();
+    render_query_at(graph, query, clock, out);
+    render_query_at(graph, query, clock + probe, out);
+}
+
+fn render_reads(graph: &GraphState, probe: i64, query: &Query, out: &mut Vec<String>) {
     let clock = graph.last_recorded_at();
     out.push(format!(
         "head {} {clock} {}",
@@ -709,6 +1018,7 @@ fn render_reads(graph: &GraphState, probe: i64, out: &mut Vec<String>) {
                 .map(|row| format!("active {as_of} {}", render_claim(row))),
         );
     }
+    render_query(graph, probe, query, out);
 }
 
 fn render_state(graph: &GraphState, out: &mut Vec<String>) {
@@ -718,16 +1028,7 @@ fn render_state(graph: &GraphState, out: &mut Vec<String>) {
             .iter()
             .map(|row| format!("event {} {}", row.event_id, row.recorded_at)),
     );
-    out.extend(graph.vocab.iter().map(|row| {
-        let action = match row.action {
-            VocabAction::Add => "add",
-            VocabAction::Retire => "retire",
-        };
-        format!(
-            "vocab {} {} {action} {}",
-            row.event_id, row.kind, row.version
-        )
-    }));
+    out.extend(graph.vocab.iter().map(render_vocab));
     out.extend(graph.nodes.iter().map(render_node));
     out.extend(graph.edges.iter().map(render_edge));
     out.extend(graph.claims.iter().map(render_claim));
@@ -751,22 +1052,23 @@ impl LeanCase {
 fn oracle_trace(seed: [u8; 32], index: usize, mut model: Model, steps: &[Step]) -> LeanCase {
     let mut lean_steps = Vec::new();
     let mut expected = Vec::new();
-    render_reads(&model.graph, 0, &mut expected);
+    render_reads(&model.graph, 0, &Query::first(), &mut expected);
     for step in steps {
         model = Model::apply(model, step);
         let applied = model.last.as_ref().expect("the model applied this step");
         lean_steps.push(format!(
-            "  ({}, {}, {}, {})",
+            "  ({}, {}, {}, {}, {})",
             applied.reopen,
             applied.now,
             applied.probe,
-            lean_op(&applied.op)
+            lean_op(&applied.op),
+            lean_query(&applied.query)
         ));
         expected.push(match &applied.expected {
             Ok(event_id) => format!("ok {event_id}"),
             Err(error) => render_error(error),
         });
-        render_reads(&model.graph, applied.probe, &mut expected);
+        render_reads(&model.graph, applied.probe, &applied.query, &mut expected);
     }
     render_state(&model.graph, &mut expected);
     LeanCase {
@@ -861,7 +1163,7 @@ fn lean_model_agrees_with_oracle() {
             .find(|&i| case.expected.get(i) != trace.get(i))
             .expect("a differing line");
         panic!(
-            "Lean and the oracle diverge at trace line {line} of sequence {}, saved in {LEAN_CASE_FILE}:\n  oracle: {:?}\n  lean:   {:?}\nsteps (reopen, now, probe, op):\n{}",
+            "Lean and the oracle diverge at trace line {line} of sequence {}, saved in {LEAN_CASE_FILE}:\n  oracle: {:?}\n  lean:   {:?}\nsteps (reopen, now, probe, op, query):\n{}",
             case.saved_as(),
             case.expected.get(line),
             trace.get(line),
