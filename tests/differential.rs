@@ -1309,3 +1309,324 @@ prop_state_machine! {
     #[test]
     fn disk_store_agrees_with_oracle(sequential 1..80 => DiskStoreUnderTest);
 }
+
+fn apply_both(store: &mut GraphStore, graph: &mut GraphState, now: i64, op: WriteOp) {
+    let applied = Applied {
+        reopen: false,
+        now,
+        op: op.clone(),
+        probe: 0,
+        query: Query::first(),
+        held: held_in_graph(graph, now, &op),
+        expected: {
+            let mut next = graph.clone();
+            next.apply(now, op.clone())
+        },
+    };
+    apply_step(
+        store,
+        &Model {
+            graph: graph.clone(),
+            last: Some(applied),
+        },
+    );
+    let _ = graph.apply(now, op);
+}
+
+fn check_against_oracle(store: &GraphStore, graph: &GraphState, query: &Query) {
+    check_reads(store, graph);
+    let clock = graph.last_recorded_at();
+    for now in [clock, clock.saturating_add(1), i64::MIN, i64::MAX, 0, -1] {
+        check_claims_at(store, graph, now);
+        check_query_at(store, graph, query, now);
+    }
+    check_by_id(store, graph, query);
+    check_history(store, graph, query);
+    check_by_kinds(store, graph, query);
+}
+
+fn replay(ops: &[(i64, WriteOp)], query: Query) {
+    let mut store = GraphStore::open_in_memory().expect("open_in_memory");
+    let mut graph = GraphState::init(0);
+    check_against_oracle(&store, &graph, &query);
+    for (now, op) in ops {
+        apply_both(&mut store, &mut graph, *now, op.clone());
+        check_against_oracle(&store, &graph, &query);
+    }
+}
+
+fn claim(n: u128) -> String {
+    Uuid::from_u128(n).to_string()
+}
+
+#[test]
+fn empty_strings_agree_with_oracle() {
+    replay(
+        &[
+            (
+                1,
+                WriteOp::AddKind {
+                    kind: String::new(),
+                },
+            ),
+            (
+                1,
+                WriteOp::RecordNode {
+                    node_id: String::new(),
+                    kind: String::new(),
+                    value: Some(String::new()),
+                },
+            ),
+            (
+                2,
+                WriteOp::RecordNode {
+                    node_id: String::new(),
+                    kind: String::new(),
+                    value: None,
+                },
+            ),
+            (
+                2,
+                WriteOp::AddKind {
+                    kind: "link".into(),
+                },
+            ),
+            (
+                3,
+                WriteOp::RecordNode {
+                    node_id: "a".into(),
+                    kind: "link".into(),
+                    value: Some(String::new()),
+                },
+            ),
+            (
+                3,
+                WriteOp::RecordEdge {
+                    edge_id: String::new(),
+                    src: String::new(),
+                    dst: "a".into(),
+                    kind: "link".into(),
+                },
+            ),
+            (
+                4,
+                WriteOp::AcquireClaim {
+                    node_id: String::new(),
+                    holder: String::new(),
+                    expires_at: 40,
+                    claim_id: claim(1),
+                },
+            ),
+        ],
+        Query {
+            node: String::new(),
+            edge: String::new(),
+            all_of: vec![String::new()],
+            none_of: vec!["missing".into()],
+            limit: 4,
+            after: 0,
+        },
+    );
+}
+
+#[test]
+fn unicode_whitespace_and_sql_metacharacters_agree_with_oracle() {
+    replay(
+        &[
+            (1, WriteOp::AddKind { kind: " ".into() }),
+            (
+                1,
+                WriteOp::AddKind {
+                    kind: "\u{1F600}".into(),
+                },
+            ),
+            (
+                1,
+                WriteOp::AddKind {
+                    kind: "k'ind".into(),
+                },
+            ),
+            (1, WriteOp::AddKind { kind: "%".into() }),
+            (1, WriteOp::AddKind { kind: "_".into() }),
+            (
+                1,
+                WriteOp::AddKind {
+                    kind: "\u{e9}".into(),
+                },
+            ),
+            (
+                2,
+                WriteOp::RecordNode {
+                    node_id: " ".into(),
+                    kind: " ".into(),
+                    value: Some("  ".into()),
+                },
+            ),
+            (
+                2,
+                WriteOp::RecordNode {
+                    node_id: "\u{1F600}".into(),
+                    kind: "\u{1F600}".into(),
+                    value: Some("n'x".into()),
+                },
+            ),
+            (
+                2,
+                WriteOp::RecordNode {
+                    node_id: "n'x".into(),
+                    kind: "k'ind".into(),
+                    value: Some("%_".into()),
+                },
+            ),
+            (
+                3,
+                WriteOp::RecordEdge {
+                    edge_id: "e'1".into(),
+                    src: " ".into(),
+                    dst: "\u{1F600}".into(),
+                    kind: "%".into(),
+                },
+            ),
+            (
+                4,
+                WriteOp::AcquireClaim {
+                    node_id: "n'x".into(),
+                    holder: "\u{1F600} ".into(),
+                    expires_at: 50,
+                    claim_id: claim(2),
+                },
+            ),
+        ],
+        Query {
+            node: "\u{1F600}".into(),
+            edge: "e'1".into(),
+            all_of: vec!["k'ind".into(), "%".into(), "_".into()],
+            none_of: vec![" ".into()],
+            limit: 8,
+            after: 0,
+        },
+    );
+}
+
+#[test]
+fn extreme_write_timestamps_agree_with_oracle() {
+    replay(
+        &[
+            (
+                i64::MIN,
+                WriteOp::AddKind {
+                    kind: "node".into(),
+                },
+            ),
+            (
+                -1,
+                WriteOp::RecordNode {
+                    node_id: "a".into(),
+                    kind: "node".into(),
+                    value: Some("v".into()),
+                },
+            ),
+            (
+                0,
+                WriteOp::AcquireClaim {
+                    node_id: "a".into(),
+                    holder: "alice".into(),
+                    expires_at: 1,
+                    claim_id: claim(3),
+                },
+            ),
+            (
+                i64::MAX - 1,
+                WriteOp::RecordNode {
+                    node_id: "a".into(),
+                    kind: "node".into(),
+                    value: Some("late".into()),
+                },
+            ),
+            (
+                i64::MAX,
+                WriteOp::TransferClaim {
+                    old_claim_id: claim(3),
+                    new_holder: "bob".into(),
+                    new_expires_at: i64::MAX,
+                    new_claim_id: claim(4),
+                },
+            ),
+        ],
+        Query {
+            node: "a".into(),
+            edge: "e1".into(),
+            all_of: vec!["node".into()],
+            none_of: Vec::new(),
+            limit: 1,
+            after: 0,
+        },
+    );
+}
+
+#[test]
+fn negative_events_after_and_long_filters_agree_with_oracle() {
+    let mut store = GraphStore::open_in_memory().expect("open_in_memory");
+    let mut graph = GraphState::init(0);
+    for kind in ["node", "task", "note", "tag"] {
+        apply_both(
+            &mut store,
+            &mut graph,
+            1,
+            WriteOp::AddKind { kind: kind.into() },
+        );
+    }
+    apply_both(
+        &mut store,
+        &mut graph,
+        2,
+        WriteOp::RecordNode {
+            node_id: "a".into(),
+            kind: "node".into(),
+            value: None,
+        },
+    );
+    apply_both(
+        &mut store,
+        &mut graph,
+        2,
+        WriteOp::RecordNode {
+            node_id: "a".into(),
+            kind: "task".into(),
+            value: Some("t".into()),
+        },
+    );
+    apply_both(
+        &mut store,
+        &mut graph,
+        2,
+        WriteOp::RecordNode {
+            node_id: "b".into(),
+            kind: "node".into(),
+            value: None,
+        },
+    );
+    apply_both(
+        &mut store,
+        &mut graph,
+        2,
+        WriteOp::RecordNode {
+            node_id: "b".into(),
+            kind: "note".into(),
+            value: None,
+        },
+    );
+    for after in [i64::MIN, -1, 0, 1] {
+        for limit in [0, 1, 3, u32::MAX] {
+            let query = Query {
+                node: "a".into(),
+                edge: "e1".into(),
+                all_of: vec!["node".into(), "task".into(), "node".into(), "note".into()],
+                none_of: vec!["tag".into(), "task".into(), "tag".into(), "missing".into()],
+                limit,
+                after,
+            };
+            check_against_oracle(&store, &graph, &query);
+        }
+    }
+}

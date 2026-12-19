@@ -1,4 +1,5 @@
-use rusqlite::{backup::Backup, params, Connection, Error};
+use flygraph_core::{EventId, GraphStore};
+use rusqlite::{Connection, Error, backup::Backup, params};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,7 @@ fn schema() -> &'static str {
 const SEED: u64 = 0x464C_5947_2026_1215;
 const T0: i64 = 3_000_000_000;
 
-extern "C" {
+unsafe extern "C" {
     fn mallopt(param: i32, value: i32) -> i32;
 }
 
@@ -139,13 +140,13 @@ impl World {
                 return i as u32;
             }
         }
-        let op = self.gen(K::NodeNew, setup);
+        let op = self.generate(K::NodeNew, setup);
         setup.push(op);
         (self.node_alive.len() - 1) as u32
     }
-    fn gen(&mut self, k: K, setup: &mut Vec<Op>) -> Op {
+    fn generate(&mut self, k: K, setup: &mut Vec<Op>) -> Op {
         self.tick += 1;
-        if self.tick % 64 == 0 {
+        if self.tick.is_multiple_of(64) {
             self.now += 1;
         }
         match k {
@@ -156,7 +157,7 @@ impl World {
             }
             K::RetireKind => {
                 if self.kinds_alive.is_empty() {
-                    let op = self.gen(K::AddKind, setup);
+                    let op = self.generate(K::AddKind, setup);
                     setup.push(op);
                 }
                 let i = self.rng.below(self.kinds_alive.len());
@@ -178,7 +179,7 @@ impl World {
                 Op::Node(nid(i), self.kind("node"), Some(v))
             }
             K::NodeRetire => {
-                let op = self.gen(K::NodeNew, setup);
+                let op = self.generate(K::NodeNew, setup);
                 setup.push(op);
                 let i = self.node(setup);
                 self.node_alive[i as usize] = false;
@@ -210,7 +211,7 @@ impl World {
                 let i = match pick {
                     Some(i) => i,
                     None => {
-                        let op = self.gen(K::EdgeNew, setup);
+                        let op = self.generate(K::EdgeNew, setup);
                         setup.push(op);
                         self.edges.len() - 1
                     }
@@ -220,7 +221,7 @@ impl World {
                 Op::Edge(eid(i as u32), nid(a), nid(b), self.kind("link"))
             }
             K::EdgeRetire => {
-                let op = self.gen(K::EdgeNew, setup);
+                let op = self.generate(K::EdgeNew, setup);
                 setup.push(op);
                 let mut i = self.edges.len() - 1;
                 for _ in 0..32 {
@@ -250,7 +251,7 @@ impl World {
                 let i = match pick {
                     Some(i) => i,
                     None => {
-                        let op = self.gen(K::NodeNew, setup);
+                        let op = self.generate(K::NodeNew, setup);
                         setup.push(op);
                         self.node_alive.len() as u32 - 1
                     }
@@ -273,7 +274,7 @@ impl World {
             }
             K::RetireClaim => {
                 if self.claims.is_empty() {
-                    let op = self.gen(K::Acquire, setup);
+                    let op = self.generate(K::Acquire, setup);
                     setup.push(op);
                 }
                 let i = self.rng.below(self.claims.len());
@@ -301,7 +302,7 @@ impl World {
                 let i = match pick {
                     Some(i) => i,
                     None => {
-                        let op = self.gen(K::Acquire, setup);
+                        let op = self.generate(K::Acquire, setup);
                         setup.push(op);
                         self.claims.len() - 1
                     }
@@ -351,13 +352,11 @@ const Q_RETK: &str = "INSERT INTO vocabulary_retirements (kind, event_id, versio
 const Q_NODE: &str = "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (?1, ?2, ?3, ?4)";
 const Q_EDGE: &str = "INSERT INTO edges (event_id, edge_id, src_node_id, dst_node_id, kind) VALUES (?1, ?2, ?3, ?4, ?5)";
 const Q_LEASE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, ?3, ?4, 'flygraph:lease', ?5)";
-const Q_TOMB: &str =
-    "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
+const Q_TOMB: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
      (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), \
      (SELECT holder FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), 'flygraph:retired', \
      (SELECT expires_at FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'))";
-const Q_XLEASE: &str =
-    "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
+const Q_XLEASE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
      (SELECT node_id FROM claims WHERE claim_id = ?3 AND kind = 'flygraph:lease'), ?4, 'flygraph:lease', ?5)";
 
 fn ns(t: Instant) -> u32 {
@@ -614,7 +613,7 @@ fn measure_write(
         let mut seg = [0u32; 4];
         let n = chunk.min(plan.samples - out[0].len());
         for i in 0..warm + n {
-            let op = w.gen(k, &mut setup);
+            let op = w.generate(k, &mut setup);
             run_setup(&c, &w, &mut setup);
             let t = Instant::now();
             write(&c, w.now, Some(&op), false, &mut seg).unwrap();
@@ -655,7 +654,7 @@ fn measure_batch(
         c.prepare_cached(Q_BEGIN).unwrap().execute([]).unwrap();
         let mut d = t.elapsed();
         for _ in 0..b {
-            let op = w.gen(k, &mut setup);
+            let op = w.generate(k, &mut setup);
             for s in setup.drain(..) {
                 let e = event(&c, w.now, false).unwrap();
                 payload(&c, e, &s).unwrap();
@@ -829,48 +828,152 @@ fn measure_rejects(env: &Env, world: &World, n: usize, out: &mut Out) {
     }
 }
 
-fn measure_reads(env: &Env, out: &mut Out) {
-    let c = env.fresh(false);
-    type Q = (&'static str, &'static [&'static str]);
-    let qs: [Q; 5] = [
-        ("vocabulary", &["SELECT version FROM vocabulary_version", "SELECT kind FROM active_vocabulary ORDER BY event_id DESC, kind ASC"]),
-        ("active_nodes", &["SELECT event_id, node_id, kind, value FROM active_nodes ORDER BY event_id DESC"]),
-        ("active_edges", &["SELECT event_id, edge_id, src_node_id, dst_node_id, kind FROM active_edges ORDER BY event_id DESC"]),
-        ("active_claims", &["SELECT event_id, claim_id, node_id, holder, kind, expires_at FROM active_claims ORDER BY event_id DESC"]),
-        ("last_recorded_at", &["SELECT recorded_at FROM event_clock"]),
-    ];
-    for (name, sqls) in qs {
-        let mut v = Vec::new();
-        let mut rows = 0usize;
-        let start = Instant::now();
-        let mut i = 0;
-        while i < 3
-            || (v.len() < 100_000 && (start.elapsed() < Duration::from_secs(3) || v.len() < 10))
-        {
-            let t = Instant::now();
-            rows = 0;
-            for sql in sqls {
-                let mut st = c.prepare_cached(sql).unwrap();
-                let n = st.column_count();
-                let mut r = st.query([]).unwrap();
-                let mut got: Vec<Vec<rusqlite::types::Value>> = Vec::new();
-                while let Some(row) = r.next().unwrap() {
-                    got.push(
-                        (0..n)
-                            .map(|j| row.get::<_, rusqlite::types::Value>(j).unwrap())
-                            .collect(),
-                    );
-                }
-                rows = got.len();
-                std::hint::black_box(&got);
-            }
-            let d = ns(t);
-            if i >= 3 {
-                v.push(d);
-            }
-            i += 1;
+fn materialize_reads(env: &Env) -> String {
+    if env.cfg == Cfg::Mem {
+        let path = format!("{}.reads.db", env.work);
+        rm(&path);
+        let mut dest = Connection::open(&path).unwrap();
+        Backup::new(env.base, &mut dest)
+            .unwrap()
+            .run_to_completion(1 << 30, Duration::ZERO, None)
+            .unwrap();
+        path
+    } else {
+        let _ = env.fresh(false);
+        env.work.clone()
+    }
+}
+
+fn sample_read(mut rows: impl FnMut() -> usize) -> (Vec<u32>, usize) {
+    let mut v = Vec::new();
+    let mut n = 0usize;
+    let start = Instant::now();
+    let mut i = 0;
+    while i < 3 || (v.len() < 100_000 && (start.elapsed() < Duration::from_secs(3) || v.len() < 10))
+    {
+        let t = Instant::now();
+        n = rows();
+        let d = ns(t);
+        if i >= 3 {
+            v.push(d);
         }
-        out.lat("read", name, "", &mut v, Some(rows));
+        i += 1;
+    }
+    (v, n)
+}
+
+fn measure_reads(env: &Env, out: &mut Out) {
+    let path = materialize_reads(env);
+    let store = GraphStore::open(&path).unwrap();
+    let now = store.last_recorded_at().unwrap();
+    let node = nid(0);
+    let edge = eid(0);
+    let all_of = ["node"];
+    let none_of = ["flygraph:retired"];
+    let names = [
+        "vocabulary",
+        "active_nodes",
+        "active_edges",
+        "active_claims",
+        "last_recorded_at",
+        "active_node",
+        "active_edge",
+        "active_lease",
+        "nodes_by_kinds",
+        "unclaimed_nodes",
+        "edges_from",
+        "edges_to",
+        "node_history",
+        "claim_history",
+        "events_after",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let (mut v, rows) = sample_read(|| match i {
+            0 => {
+                let vocabulary = store.vocabulary().unwrap();
+                std::hint::black_box(&vocabulary);
+                vocabulary.kinds.len()
+            }
+            1 => {
+                let rows = store.active_nodes().unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            2 => {
+                let rows = store.active_edges().unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            3 => {
+                let rows = store.active_claims(now).unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            4 => {
+                let clock = store.last_recorded_at().unwrap();
+                std::hint::black_box(clock);
+                1
+            }
+            5 => {
+                let rows = store.active_node(&node).unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            6 => {
+                let row = store.active_edge(&edge).unwrap();
+                std::hint::black_box(&row);
+                usize::from(row.is_some())
+            }
+            7 => {
+                let row = store.active_lease(&node, now).unwrap();
+                std::hint::black_box(&row);
+                usize::from(row.is_some())
+            }
+            8 => {
+                let rows = store.nodes_by_kinds(&all_of, &none_of, 32).unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            9 => {
+                let rows = store.unclaimed_nodes(&all_of, &none_of, now, 32).unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            10 => {
+                let rows = store.edges_from(&node).unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            11 => {
+                let rows = store.edges_to(&node).unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            12 => {
+                let rows = store.node_history(&node).unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            13 => {
+                let rows = store.claim_history(&node).unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+            _ => {
+                let rows = store.events_after(EventId(0), 32).unwrap();
+                std::hint::black_box(&rows);
+                rows.len()
+            }
+        });
+        let variant = if env.cfg == Cfg::Mem {
+            "wal_on_disk"
+        } else {
+            ""
+        };
+        out.lat("read", name, variant, &mut v, Some(rows));
+    }
+    if env.cfg == Cfg::Mem {
+        rm(&path);
     }
 }
 
@@ -966,7 +1069,7 @@ fn build_history(size: i64) -> (Connection, World) {
     }
     while last < size {
         let k = w.history_kind();
-        let op = w.gen(k, &mut setup);
+        let op = w.generate(k, &mut setup);
         setup.push(op);
         for s in setup.drain(..) {
             last = write(&c, w.now, Some(&s), false, &mut seg).unwrap();
@@ -1074,7 +1177,10 @@ fn write_environment(
     let rows: Vec<(&str, String)> = vec![
         ("date_utc", sh("date -u +%FT%TZ")),
         ("schema_path", schema_path.to_string()),
-        ("schema_sha256", sh(&format!("sha256sum '{schema_path}' | cut -d' ' -f1"))),
+        (
+            "schema_sha256",
+            sh(&format!("sha256sum '{schema_path}' | cut -d' ' -f1")),
+        ),
         ("schema_bytes", schema().len().to_string()),
         ("schema_lines", schema().lines().count().to_string()),
         ("sqlite_version", rusqlite::version().to_string()),
@@ -1085,25 +1191,59 @@ fn write_environment(
         ("wal_autocheckpoint", one("PRAGMA wal_autocheckpoint")),
         ("foreign_keys", "ON in every connection".into()),
         ("rustc", sh("rustc -V")),
-        ("cargo_profile", if cfg!(debug_assertions) { "debug (NOT a valid baseline)".into() } else { "release".into() }),
+        (
+            "cargo_profile",
+            if cfg!(debug_assertions) {
+                "debug (NOT a valid baseline)".into()
+            } else {
+                "release".into()
+            },
+        ),
         ("kernel", sh("uname -srm")),
-        ("cpu_models", sh("lscpu | grep -E 'Model name|^CPU\\(s\\)|max MHz' | sed -E 's/ +/ /g'")),
-        ("cpu_affinity", sh("taskset -p $PPID 2>/dev/null | sed 's/.*: //'")),
-        ("mem_total", sh("grep MemTotal /proc/meminfo | sed -E 's/ +/ /g'")),
+        (
+            "cpu_models",
+            sh("lscpu | grep -E 'Model name|^CPU\\(s\\)|max MHz' | sed -E 's/ +/ /g'"),
+        ),
+        (
+            "cpu_affinity",
+            sh("taskset -p $PPID 2>/dev/null | sed 's/.*: //'"),
+        ),
+        (
+            "mem_total",
+            sh("grep MemTotal /proc/meminfo | sed -E 's/ +/ /g'"),
+        ),
         ("loadavg_at_start", sh("cat /proc/loadavg")),
         ("data_dir", sh(&format!("cd '{data_dir}' && pwd"))),
-        ("data_dir_filesystem", sh(&format!("findmnt -n -T '{data_dir}' -o SOURCE,FSTYPE,OPTIONS"))),
-        ("data_dir_device", sh(&format!("lsblk -dn -o NAME,MODEL,ROTA,TRAN $(findmnt -n -T '{data_dir}' -o SOURCE | sed -E 's/p?[0-9]+$//') 2>/dev/null | sed -E 's/ +/ /g'"))),
+        (
+            "data_dir_filesystem",
+            sh(&format!(
+                "findmnt -n -T '{data_dir}' -o SOURCE,FSTYPE,OPTIONS"
+            )),
+        ),
+        (
+            "data_dir_device",
+            sh(&format!(
+                "lsblk -dn -o NAME,MODEL,ROTA,TRAN $(findmnt -n -T '{data_dir}' -o SOURCE | sed -E 's/p?[0-9]+$//') 2>/dev/null | sed -E 's/ +/ /g'"
+            )),
+        ),
         ("seed", format!("{SEED:#x}")),
-        ("samples_per_write_op", format!("{samples} (wal_full: as many as fit in {full_budget}s of measured time per op; see samples column)")),
-        ("malloc", "glibc mallopt(M_TRIM_THRESHOLD=1GiB, M_TOP_PAD=64MiB) unless --no-mallopt".into()),
+        (
+            "samples_per_write_op",
+            format!(
+                "{samples} (wal_full: as many as fit in {full_budget}s of measured time per op; see samples column)"
+            ),
+        ),
+        (
+            "malloc",
+            "glibc mallopt(M_TRIM_THRESHOLD=1GiB, M_TOP_PAD=64MiB) unless --no-mallopt".into(),
+        ),
     ];
     for (k, v) in rows {
         env_row(f, run, k, &v);
     }
 }
 
-fn median(v: &mut Vec<f64>) -> f64 {
+fn median(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
 }
@@ -1133,8 +1273,8 @@ fn summarize(dir: &str) {
         let col =
             |i: usize| -> Vec<f64> { rs.iter().map(|r| r[i].parse::<f64>().unwrap()).collect() };
         let (p50, p99) = (col(8), col(10));
-        let lo = |v: &Vec<f64>| v.iter().cloned().fold(f64::MAX, f64::min);
-        let hi = |v: &Vec<f64>| v.iter().cloned().fold(0.0, f64::max);
+        let lo = |v: &[f64]| v.iter().cloned().fold(f64::MAX, f64::min);
+        let hi = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
         let m50 = median(&mut p50.clone());
         let spread = 100.0 * (hi(&p50) - lo(&p50)) / m50;
         writeln!(
@@ -1286,8 +1426,17 @@ fn main() {
             &format!("history_{size}"),
             &format!(
                 "events={} kinds={} kind_retirements={} node_rows={} edge_rows={} claim_rows={} active_nodes={} active_edges={} active_claims={} db_bytes={} build_secs={:.1}",
-                cnt("events"), cnt("vocabulary"), cnt("vocabulary_retirements"), cnt("nodes"), cnt("edges"), cnt("claims"),
-                cnt("active_nodes"), cnt("active_edges"), cnt("active_claims"), bytes, t.elapsed().as_secs_f64()
+                cnt("events"),
+                cnt("vocabulary"),
+                cnt("vocabulary_retirements"),
+                cnt("nodes"),
+                cnt("edges"),
+                cnt("claims"),
+                cnt("active_nodes"),
+                cnt("active_edges"),
+                cnt("active_claims"),
+                bytes,
+                t.elapsed().as_secs_f64()
             ),
         );
         if let Some(f) = stof.as_mut() {

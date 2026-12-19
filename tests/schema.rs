@@ -946,3 +946,508 @@ fn writer_waits_out_a_held_immediate_lock() {
     let store = GraphStore::open(&path).expect("re-open");
     assert_eq!(store.active_node("a").expect("node").len(), 1);
 }
+
+fn insert_event(conn: &Connection) -> i64 {
+    next_event(conn)
+}
+
+#[test]
+fn vocabulary_retirements_guard_rejects_a_second_retirement() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let conn = raw(&dir.db());
+    let tx = conn.unchecked_transaction().expect("begin");
+    let event_id = insert_event(&tx);
+    assert_eq!(
+        aborted(&tx, &retire_kind_sql("draft", event_id)),
+        "INVARIANT: kind already retired"
+    );
+}
+
+#[test]
+fn nodes_guard_rejects_retired_nodes_and_valued_tombstones() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let mut store = GraphStore::open(dir.db()).expect("re-open");
+    store.record_node(100, "gone", "node", None).expect("node");
+    store
+        .record_node(100, "gone", "flygraph:retired", None)
+        .expect("retire");
+    drop(store);
+    let conn = raw(&dir.db());
+    let tx = conn.unchecked_transaction().expect("begin");
+    let event_id = insert_event(&tx);
+    assert_eq!(
+        aborted(
+            &tx,
+            &format!(
+                "INSERT INTO nodes (event_id, node_id, kind, value) VALUES ({event_id}, 'gone', 'node', NULL)"
+            )
+        ),
+        "INVARIANT: node is permanently retired"
+    );
+    let event_id = insert_event(&tx);
+    assert_eq!(
+        aborted(
+            &tx,
+            &format!(
+                "INSERT INTO nodes (event_id, node_id, kind, value) VALUES ({event_id}, 'b', 'flygraph:retired', 'why')"
+            )
+        ),
+        "INVARIANT: node retirement value must be None"
+    );
+}
+
+#[test]
+fn edges_guard_covers_each_enforced_branch() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let mut store = GraphStore::open(dir.db()).expect("re-open");
+    store.record_node(100, "c", "node", None).expect("node");
+    store
+        .record_edge(100, "gone", "a", "b", "link")
+        .expect("edge");
+    store
+        .record_edge(100, "gone", "a", "b", "flygraph:retired")
+        .expect("retire");
+    store.record_node(100, "dead", "node", None).expect("node");
+    store
+        .record_node(100, "dead", "flygraph:retired", None)
+        .expect("retire");
+    drop(store);
+    let conn = raw(&dir.db());
+    let tx = conn.unchecked_transaction().expect("begin");
+    let event_id = insert_event(&tx);
+    let insert = |event_id: i64, edge: &str, src: &str, dst: &str, kind: &str| {
+        format!(
+            "INSERT INTO edges (event_id, edge_id, src_node_id, dst_node_id, kind) \
+             VALUES ({event_id}, '{edge}', '{src}', '{dst}', '{kind}')"
+        )
+    };
+    assert_eq!(
+        aborted(&tx, &insert(event_id, "e2", "a", "b", "ghost")),
+        "INVARIANT: kind unknown or retired"
+    );
+    assert_eq!(
+        aborted(&tx, &insert(event_id, "gone", "a", "b", "link")),
+        "INVARIANT: edge is permanently retired"
+    );
+    assert_eq!(
+        aborted(&tx, &insert(event_id, "e3", "a", "missing", "link")),
+        "NOT_FOUND: edge endpoint node does not exist"
+    );
+    assert_eq!(
+        aborted(&tx, &insert(event_id, "e4", "dead", "a", "link")),
+        "INVARIANT: edge endpoint node is retired"
+    );
+    assert_eq!(
+        aborted(
+            &tx,
+            &insert(event_id, "unknown", "a", "b", "flygraph:retired")
+        ),
+        "NOT_FOUND: cannot retire unknown edge"
+    );
+    assert_eq!(
+        aborted(&tx, &insert(event_id, "e", "b", "a", "flygraph:retired")),
+        "INVARIANT: edge retirement endpoints mismatch"
+    );
+}
+
+#[test]
+fn claims_retire_guard_covers_each_enforced_branch() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let conn = raw(&dir.db());
+    let live: String = conn
+        .query_row(
+            "SELECT claim_id FROM claims WHERE kind = 'flygraph:lease'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("claim");
+    let tx = conn.unchecked_transaction().expect("begin");
+    let event_id = insert_event(&tx);
+    let tombstone = |event_id: i64, claim_id: &str| {
+        format!(
+            "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+             VALUES ({event_id}, '{claim_id}', 'a', 'alice', 'flygraph:retired', 500)"
+        )
+    };
+    assert_eq!(
+        aborted(&tx, &tombstone(event_id, &Uuid::new_v4().to_string())),
+        "NOT_FOUND: unknown claim_id"
+    );
+    tx.execute_batch(&tombstone(event_id, &live))
+        .expect("retire");
+    let event_id = insert_event(&tx);
+    assert_eq!(
+        aborted(&tx, &tombstone(event_id, &live)),
+        "INVARIANT: claim already retired"
+    );
+}
+
+#[test]
+fn claims_lease_guard_covers_each_enforced_branch() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let mut store = GraphStore::open(dir.db()).expect("re-open");
+    store.record_node(100, "dead", "node", None).expect("node");
+    store
+        .record_node(100, "dead", "flygraph:retired", None)
+        .expect("retire");
+    drop(store);
+    let conn = raw(&dir.db());
+    let live: String = conn
+        .query_row(
+            "SELECT claim_id FROM claims WHERE kind = 'flygraph:lease'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("claim");
+    let tx = conn.unchecked_transaction().expect("begin");
+    let lease = |event_id: i64, claim_id: &str, node: &str, expires: i64| {
+        format!(
+            "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+             VALUES ({event_id}, '{claim_id}', '{node}', 'bob', 'flygraph:lease', {expires})"
+        )
+    };
+    let event_id = insert_event(&tx);
+    assert_eq!(
+        aborted(
+            &tx,
+            &lease(event_id, &Uuid::new_v4().to_string(), "missing", 900)
+        ),
+        "NOT_FOUND: claim target node does not exist"
+    );
+    assert_eq!(
+        aborted(
+            &tx,
+            &lease(event_id, &Uuid::new_v4().to_string(), "dead", 900)
+        ),
+        "INVARIANT: cannot claim retired node"
+    );
+    assert_eq!(
+        aborted(&tx, &lease(event_id, &live, "b", 900)),
+        "INVARIANT: claim_id must be fresh"
+    );
+    assert_eq!(
+        aborted(&tx, &lease(event_id, &Uuid::new_v4().to_string(), "b", 100)),
+        "INVARIANT: expires_at must be > recorded_at"
+    );
+    tx.execute_batch(&format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{live}', 'a', 'alice', 'flygraph:retired', 500)"
+    ))
+    .expect("retire for transfer");
+    assert_eq!(
+        aborted(&tx, &lease(event_id, &live, "a", 900)),
+        "INVARIANT: new_claim_id must be fresh"
+    );
+    assert_eq!(
+        aborted(&tx, &lease(event_id, &Uuid::new_v4().to_string(), "a", 100)),
+        "INVARIANT: new_expires_at must be > recorded_at"
+    );
+}
+
+#[test]
+fn transfer_onto_a_retired_node_is_rejected() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let mut store = GraphStore::open(dir.db()).expect("re-open");
+    store
+        .record_node(100, "a", "flygraph:retired", None)
+        .expect("retire");
+    drop(store);
+    let conn = raw(&dir.db());
+    let live: String = conn
+        .query_row(
+            "SELECT claim_id FROM claims WHERE kind = 'flygraph:lease'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("claim");
+    let tx = conn.unchecked_transaction().expect("begin");
+    let event_id = insert_event(&tx);
+    tx.execute_batch(&format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{live}', 'a', 'alice', 'flygraph:retired', 500)"
+    ))
+    .expect("retire claim");
+    let successor = Uuid::new_v4();
+    assert_eq!(
+        aborted(
+            &tx,
+            &format!(
+                "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+                 VALUES ({event_id}, '{successor}', 'a', 'bob', 'flygraph:lease', 900)"
+            )
+        ),
+        "INVARIANT: target node is retired"
+    );
+}
+
+#[test]
+fn transfer_of_an_expired_lease_is_rejected() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let conn = raw(&dir.db());
+    let live: String = conn
+        .query_row(
+            "SELECT claim_id FROM claims WHERE kind = 'flygraph:lease'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("claim");
+    let tx = conn.unchecked_transaction().expect("begin");
+    tx.execute_batch(
+        "INSERT INTO events (event_id, recorded_at) \
+         SELECT MAX(event_id) + 1, 500 FROM events",
+    )
+    .expect("advance clock");
+    let event_id = insert_event(&tx);
+    tx.execute_batch(&format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{live}', 'a', 'alice', 'flygraph:retired', 500)"
+    ))
+    .expect("retire expired");
+    assert_eq!(
+        aborted(
+            &tx,
+            &format!(
+                "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+                 VALUES ({event_id}, '{}', 'a', 'bob', 'flygraph:lease', 900)",
+                Uuid::new_v4()
+            )
+        ),
+        "CONFLICT: old claim expired at recorded_at"
+    );
+}
+
+fn foreign_keys(conn: &Connection, table: &str) -> Vec<(String, String, String)> {
+    let sql = format!("SELECT \"table\", \"from\", \"to\" FROM pragma_foreign_key_list('{table}')");
+    let mut statement = conn.prepare(&sql).expect("foreign key list");
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("foreign key rows");
+    let mut keys: Vec<(String, String, String)> =
+        rows.map(|row| row.expect("foreign key")).collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn schema_enforces_foreign_keys() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let conn = raw(&dir.db());
+    assert_eq!(
+        foreign_keys(&conn, "vocabulary"),
+        [("events".into(), "event_id".into(), "event_id".into())]
+    );
+    assert_eq!(
+        foreign_keys(&conn, "vocabulary_retirements"),
+        [
+            ("events".into(), "event_id".into(), "event_id".into()),
+            ("vocabulary".into(), "kind".into(), "kind".into()),
+        ]
+    );
+    let row_keys = [
+        ("events".into(), "event_id".into(), "event_id".into()),
+        ("vocabulary".into(), "kind".into(), "kind".into()),
+    ];
+    assert_eq!(foreign_keys(&conn, "nodes"), row_keys);
+    assert_eq!(foreign_keys(&conn, "edges"), row_keys);
+    assert_eq!(foreign_keys(&conn, "claims"), row_keys);
+    let orphan =
+        "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (99, 'z', 'node', NULL)";
+    match conn.execute_batch(orphan) {
+        Err(rusqlite::Error::SqliteFailure(code, Some(message))) => {
+            assert_eq!(code.code, ErrorCode::ConstraintViolation, "{orphan}");
+            assert_eq!(message, "FOREIGN KEY constraint failed");
+        }
+        other => panic!("expected FOREIGN KEY failure from `{orphan}`, got {other:?}"),
+    }
+    conn.pragma_update(None, "foreign_keys", "OFF")
+        .expect("fk off");
+    conn.execute_batch(orphan)
+        .expect("orphan insert succeeds with foreign keys off");
+}
+
+fn race_claim_endings(path: &Path, original: Uuid) -> Vec<Result<i64, StoreError>> {
+    let start = Barrier::new(WRITERS);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (path, start) = (path, &start);
+                scope.spawn(move || {
+                    let mut store = GraphStore::open(path).expect("open");
+                    start.wait();
+                    if writer % 2 == 0 {
+                        store
+                            .transfer_claim(2, original, "bob", 2000, Uuid::new_v4())
+                            .map(|id| id.0)
+                    } else {
+                        store.retire_claim(2, original).map(|id| id.0)
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().expect("writer"))
+            .collect()
+    })
+}
+
+fn history_kinds(store: &GraphStore) -> Vec<String> {
+    store
+        .claim_history("n")
+        .expect("history")
+        .into_iter()
+        .map(|recorded| recorded.row.kind)
+        .collect()
+}
+
+fn assert_transferred_claim(store: &GraphStore, original: Uuid, successor: Uuid) {
+    let history = store.claim_history("n").expect("history");
+    assert_eq!(
+        history_kinds(store),
+        ["flygraph:lease", "flygraph:retired", "flygraph:lease"]
+    );
+    assert_eq!(history[0].row.claim_id, successor);
+    assert_eq!(history[0].row.holder, "bob");
+    assert_eq!(history[1].row.claim_id, original);
+    assert_eq!(history[2].row.claim_id, original);
+    assert_eq!(history[2].row.holder, "alice");
+}
+
+fn assert_retired_claim(store: &GraphStore, original: Uuid) {
+    let history = store.claim_history("n").expect("history");
+    assert_eq!(history_kinds(store), ["flygraph:retired", "flygraph:lease"]);
+    assert_eq!(history[0].row.claim_id, original);
+    assert_eq!(history[1].row.claim_id, original);
+    assert_eq!(history[1].row.holder, "alice");
+}
+
+fn assert_claim_end_state(store: &GraphStore, original: Uuid) {
+    match store.active_lease("n", 2).expect("lease") {
+        Some(lease) => {
+            assert_eq!(lease.node_id, "n");
+            assert_eq!(lease.holder, "bob");
+            assert_ne!(lease.claim_id, original);
+            assert_transferred_claim(store, original, lease.claim_id);
+        }
+        None => assert_retired_claim(store, original),
+    }
+}
+
+#[test]
+fn concurrent_transfers_and_retirements_are_serialized() {
+    let dir = TempDir::new();
+    let path = dir.db();
+    let mut setup = GraphStore::open(&path).expect("open");
+    setup.add_kind(1, "node").expect("add_kind");
+    setup.record_node(1, "n", "node", None).expect("node");
+    let original = Uuid::new_v4();
+    setup
+        .acquire_claim(1, "n", "alice", 1000, original)
+        .expect("claim");
+    drop(setup);
+    let results = race_claim_endings(&path, original);
+    let wins = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(wins, 1, "one writer retires or transfers the live claim");
+    let store = GraphStore::open(&path).expect("re-open");
+    assert_claim_end_state(&store, original);
+}
+
+#[test]
+fn concurrent_vocabulary_writes_are_serialized() {
+    let dir = TempDir::new();
+    let path = dir.db();
+    GraphStore::open(&path).expect("open");
+    let start = Barrier::new(WRITERS);
+    let results: Vec<Result<i64, StoreError>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    let mut store = GraphStore::open(path).expect("open");
+                    start.wait();
+                    store.add_kind(2, "shared").map(|id| id.0)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().expect("writer"))
+            .collect()
+    });
+    let wins = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(wins, 1);
+    for result in results {
+        match result {
+            Ok(_) => {}
+            Err(StoreError::InvariantViolation(message)) => {
+                assert_eq!(message, "INVARIANT: kind already exists");
+            }
+            Err(other) => panic!("vocabulary write: {other:?}"),
+        }
+    }
+    let store = GraphStore::open(&path).expect("re-open");
+    assert_eq!(store.vocabulary().expect("vocabulary").version, 2);
+}
+
+#[test]
+fn concurrent_readers_observe_committed_writes() {
+    let dir = TempDir::new();
+    let path = dir.db();
+    let mut setup = GraphStore::open(&path).expect("open");
+    setup.add_kind(1, "node").expect("add_kind");
+    drop(setup);
+    let start = Barrier::new(WRITERS + 2);
+    std::thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            let (path, start) = (&path, &start);
+            scope.spawn(move || {
+                let mut store = GraphStore::open(path).expect("open");
+                start.wait();
+                for i in 0..20 {
+                    let node = format!("r{writer}-{i}");
+                    store
+                        .record_node(2, &node, "node", Some("v"))
+                        .expect("write");
+                }
+            });
+        }
+        for _ in 0..2 {
+            let (path, start) = (&path, &start);
+            scope.spawn(move || {
+                let store = GraphStore::open(path).expect("open");
+                start.wait();
+                for _ in 0..40 {
+                    let clock = store.last_recorded_at().expect("clock");
+                    let _ = store.vocabulary().expect("vocabulary");
+                    let _ = store.active_nodes().expect("nodes");
+                    let _ = store.active_edges().expect("edges");
+                    let _ = store.active_claims(clock).expect("claims");
+                    let _ = store.active_node("r0-0").expect("node");
+                    let _ = store.active_edge("none").expect("edge");
+                    let _ = store.active_lease("r0-0", clock).expect("lease");
+                    let _ = store.nodes_by_kinds(&["node"], &[], 8).expect("kinds");
+                    let _ = store
+                        .unclaimed_nodes(&["node"], &[], clock, 8)
+                        .expect("unclaimed");
+                    let _ = store.edges_from("r0-0").expect("from");
+                    let _ = store.edges_to("r0-0").expect("to");
+                    let _ = store.node_history("r0-0").expect("history");
+                    let _ = store.claim_history("r0-0").expect("claims");
+                    let _ = store
+                        .events_after(flygraph_core::EventId(0), 8)
+                        .expect("log");
+                }
+            });
+        }
+    });
+    let store = GraphStore::open(&path).expect("re-open");
+    assert_eq!(store.active_nodes().expect("nodes").len(), WRITERS * 20);
+}
