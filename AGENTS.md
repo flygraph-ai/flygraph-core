@@ -84,8 +84,3 @@ cargo test
 | **Property-Based Suite (`proptest`)** | One generated step strategy drives three comparisons with `tests/oracle/mod.rs`, each checked at every step and covering every read the model defines: `GraphStore::open_in_memory()` (**≥200 cases**); an on-disk `GraphStore` re-opened mid-sequence, comparing stored rows as well as reads (**≥100 cases**); and the Lean model run through `tests/flygraph-core-trace.lean` (**≥50 sequences**). A failing case is appended to a file under `tests/proptest-regressions/` and replayed first on later runs; commit that file with the fix |
 | **Schema & Re-Open Tests** | Direct SQL `UPDATE`/`DELETE`/seed-retirement/reserved-kind insertion/clock-rewind/lease-overlap are rejected by the schema; opening the same temp DB file twice preserves exact `events` count and `V.version` |
 | **Formal Proof (`lean`)** | `lean tests/flygraph-core.lean` exits 0 with no output, on the version `lean-toolchain` pins. Core Lean only (no Mathlib, no Lake project), no `sorry`, and only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`) |
-
----
-
-## 7. Open Follow-Ups
-- **Times before the last event.** `active_claims`, `active_lease` and `unclaimed_nodes` answer an `as_of` earlier than the last event from today's rows, not from history; decide whether to keep, clamp or refuse such times, starting with the Lean model.
