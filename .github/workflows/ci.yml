@@ -11,22 +11,28 @@ permissions:
 jobs:
   comments:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Zero-comment check
         run: python3 .github/zero_comments.py
   rust:
+    name: ${{ matrix.check_name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             rust: "1.89"
+            check_name: "rust (1.89)"
           - os: ubuntu-latest
             rust: stable
+            check_name: "rust (stable)"
           - os: macos-latest
             rust: stable
+            check_name: "rust (macos-latest, stable)"
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -105,7 +111,8 @@ jobs:
       - name: downstream consumer
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
-          pkg="$PWD/target/package/flygraph-core-0.7.0"
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "flygraph-core"))')
+          pkg="$PWD/target/package/flygraph-core-$version"
           test -d "$pkg"
           tmp=$(mktemp -d)
           cleanup() { rm -rf "$tmp"; }
@@ -176,6 +183,7 @@ jobs:
           cargo run --manifest-path "$tmp/Cargo.toml"
   supply-chain:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -183,6 +191,7 @@ jobs:
           command: check advisories bans licenses sources
   semver:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -205,6 +214,7 @@ jobs:
           fi
   fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install nightly
