@@ -110,13 +110,13 @@ const SELECT_EVENTS_AFTER: &str = "WITH page AS (SELECT event_id, recorded_at FR
      SELECT * FROM (\
      SELECT p.event_id AS event_id, p.recorded_at AS recorded_at, 'vocabulary' AS source, \
      r.kind AS kind, r.action AS detail, NULL AS extra, NULL AS more, r.version AS version \
-     FROM page p JOIN vocabulary r ON r.event_id = p.event_id \
+     FROM page p CROSS JOIN vocabulary r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'nodes', r.kind, r.node_id, r.value, NULL, NULL \
-     FROM page p JOIN nodes r ON r.event_id = p.event_id \
+     FROM page p CROSS JOIN nodes r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'edges', r.kind, r.edge_id, r.src_node_id, r.dst_node_id, NULL \
-     FROM page p JOIN edges r ON r.event_id = p.event_id \
+     FROM page p CROSS JOIN edges r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'claims', r.kind, r.claim_id, r.node_id, r.holder, r.expires_at \
-     FROM page p JOIN claims r ON r.event_id = p.event_id) \
+     FROM page p CROSS JOIN claims r ON r.event_id = p.event_id) \
      ORDER BY event_id ASC, \
      CASE kind WHEN 'flygraph:retired' THEN 0 WHEN 'flygraph:lease' THEN 1 ELSE 2 END ASC, \
      kind ASC, detail ASC";
@@ -243,16 +243,24 @@ pub struct GraphStore {
 
 impl GraphStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::init(Connection::open(path).map_err(fail)?)
+        let path = path.as_ref();
+        refuse_short_header(path)?;
+        let allow_create = !existing_nonempty(path);
+        Self::init(Connection::open(path).map_err(fail)?, allow_create)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        Self::init(Connection::open_in_memory().map_err(fail)?)
+        Self::init(Connection::open_in_memory().map_err(fail)?, true)
     }
 
-    fn init(mut conn: Connection) -> Result<Self, StoreError> {
+    fn init(mut conn: Connection, allow_create: bool) -> Result<Self, StoreError> {
         conn.busy_timeout(BUSY_TIMEOUT).map_err(fail)?;
         let fresh = needs_schema(&conn)?;
+        if fresh && !allow_create {
+            return Err(StoreError::Storage(
+                "STORAGE: refusing to initialize a non-empty database file".into(),
+            ));
+        }
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(fail)?;
         conn.pragma_update(None, "synchronous", "FULL")
@@ -486,6 +494,25 @@ impl GraphStore {
     }
 }
 
+fn existing_nonempty(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+}
+
+fn refuse_short_header(path: &Path) -> Result<(), StoreError> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    let len = meta.len();
+    if meta.is_file() && len > 0 && len < 100 {
+        return Err(StoreError::Storage(format!(
+            "STORAGE: database file is truncated: {len} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
     let deadline = Instant::now() + WAL_DEADLINE;
     loop {
@@ -689,5 +716,55 @@ fn fail(error: rusqlite::Error) -> StoreError {
         StoreError::NotFound(raised.to_string())
     } else {
         StoreError::Storage(format!("STORAGE: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod live_pragmas {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("flygraph-s2a-pragma-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            TempDir(dir)
+        }
+
+        fn db(&self) -> std::path::PathBuf {
+            self.0.join("graph.db")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pragma_i64(conn: &Connection, name: &str) -> i64 {
+        conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+            .expect(name)
+    }
+
+    #[test]
+    fn live_connection_pragmas_match_wal_full_and_busy_timeout() {
+        let dir = TempDir::new();
+        let path = dir.db();
+        let store = GraphStore::open(&path).expect("open");
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        assert_eq!(mode, "wal");
+        assert_eq!(pragma_i64(&store.conn, "foreign_keys"), 1);
+        assert_eq!(pragma_i64(&store.conn, "synchronous"), 2);
+        assert_eq!(pragma_i64(&store.conn, "busy_timeout"), 5000);
     }
 }
