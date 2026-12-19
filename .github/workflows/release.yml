@@ -1,10 +1,9 @@
 name: Release
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types: [published]
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
   cancel-in-progress: false
 permissions:
   contents: read
@@ -15,6 +14,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
       - name: Install Rust
         run: |
           rustup toolchain install stable
@@ -22,11 +23,13 @@ jobs:
           rustc --version
           cargo --version
       - name: Verify tag matches Cargo.toml version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "flygraph-core"))')
           expected="v$version"
-          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
-            printf 'tag %s does not match Cargo.toml version %s\n' "$GITHUB_REF_NAME" "$expected" >&2
+          if [ "$RELEASE_TAG" != "$expected" ]; then
+            printf 'tag %s does not match Cargo.toml version %s\n' "$RELEASE_TAG" "$expected" >&2
             exit 1
           fi
       - name: Dry-run publish
