@@ -428,6 +428,70 @@ fn second_lease_on_a_node_aborts() {
 }
 
 #[test]
+fn same_event_retire_does_not_bypass_lease_guards_on_other_nodes() {
+    let dir = TempDir::new();
+    let mut store = GraphStore::open(dir.db()).expect("open");
+    store.add_kind(100, "node").expect("kind");
+    store.record_node(100, "a", "node", None).expect("a");
+    store.record_node(100, "b", "node", None).expect("b");
+    let claim_a = Uuid::new_v4();
+    let claim_b = Uuid::new_v4();
+    store
+        .acquire_claim(100, "a", "alice", 500, claim_a)
+        .expect("lease a");
+    store
+        .acquire_claim(100, "b", "bob", 500, claim_b)
+        .expect("lease b");
+    drop(store);
+
+    let conn = raw(&dir.db());
+    let tx = conn.unchecked_transaction().expect("begin");
+    let event_id = next_event(&tx);
+    tx.execute_batch(&format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{claim_a}', 'a', 'alice', 'flygraph:retired', 500)"
+    ))
+    .expect("retire a");
+
+    let missing = format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{}', 'c', 'carol', 'flygraph:lease', 900)",
+        Uuid::new_v4()
+    );
+    assert_eq!(
+        aborted(&tx, &missing),
+        "NOT_FOUND: claim target node does not exist"
+    );
+
+    let overlap_b = format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{}', 'b', 'carol', 'flygraph:lease', 900)",
+        Uuid::new_v4()
+    );
+    assert_eq!(
+        aborted(&tx, &overlap_b),
+        "CONFLICT: node already holds an active lease"
+    );
+
+    let successor = Uuid::new_v4();
+    tx.execute_batch(&format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{successor}', 'a', 'carol', 'flygraph:lease', 900)"
+    ))
+    .expect("successor on a");
+
+    let second_on_a = format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{}', 'a', 'dave', 'flygraph:lease', 900)",
+        Uuid::new_v4()
+    );
+    assert_eq!(
+        aborted(&tx, &second_on_a),
+        "CONFLICT: node already holds an active lease"
+    );
+}
+
+#[test]
 fn rows_cannot_use_a_kind_outside_the_vocabulary() {
     let dir = TempDir::new();
     populate(&dir.db());

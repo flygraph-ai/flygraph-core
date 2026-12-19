@@ -139,7 +139,7 @@ END;
 
 CREATE TRIGGER claims_lease_guard BEFORE INSERT ON claims
 WHEN NEW.kind = 'flygraph:lease'
- AND NOT EXISTS (SELECT 1 FROM claims WHERE event_id = NEW.event_id AND kind = 'flygraph:retired') BEGIN
+ AND NOT EXISTS (SELECT 1 FROM claims WHERE event_id = NEW.event_id AND kind = 'flygraph:retired' AND node_id = NEW.node_id) BEGIN
   SELECT RAISE(ABORT, 'NOT_FOUND: claim target node does not exist') WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id);
   SELECT RAISE(ABORT, 'INVARIANT: cannot claim retired node') WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'flygraph:retired');
   SELECT RAISE(ABORT, 'INVARIANT: claim_id must be fresh') WHERE EXISTS (SELECT 1 FROM claims WHERE claim_id = NEW.claim_id);
@@ -152,15 +152,19 @@ END;
 
 CREATE TRIGGER claims_successor_guard BEFORE INSERT ON claims
 WHEN NEW.kind = 'flygraph:lease'
- AND EXISTS (SELECT 1 FROM claims WHERE event_id = NEW.event_id AND kind = 'flygraph:retired') BEGIN
+ AND EXISTS (SELECT 1 FROM claims WHERE event_id = NEW.event_id AND kind = 'flygraph:retired' AND node_id = NEW.node_id) BEGIN
+  SELECT RAISE(ABORT, 'NOT_FOUND: claim target node does not exist') WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id);
   SELECT RAISE(ABORT, 'INVARIANT: target node is retired')
    WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'flygraph:retired');
   SELECT RAISE(ABORT, 'CONFLICT: old claim expired at recorded_at')
-   WHERE EXISTS (SELECT 1 FROM claims WHERE event_id = NEW.event_id AND kind = 'flygraph:retired'
+   WHERE EXISTS (SELECT 1 FROM claims WHERE event_id = NEW.event_id AND kind = 'flygraph:retired' AND node_id = NEW.node_id
                     AND expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id));
   SELECT RAISE(ABORT, 'INVARIANT: new_claim_id must be fresh') WHERE EXISTS (SELECT 1 FROM claims WHERE claim_id = NEW.claim_id);
   SELECT RAISE(ABORT, 'INVARIANT: new_expires_at must be > recorded_at')
    WHERE NEW.expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);
+  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')
+   WHERE EXISTS (SELECT 1 FROM unretired_leases WHERE node_id = NEW.node_id
+                    AND expires_at > (SELECT recorded_at FROM events WHERE event_id = NEW.event_id));
 END;
 
 CREATE TRIGGER claims_retire_guard BEFORE INSERT ON claims WHEN NEW.kind = 'flygraph:retired' BEGIN

@@ -1334,8 +1334,8 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "lease conflict check dropped",
-            "  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE EXISTS (SELECT 1 FROM unretired_leases WHERE node_id = NEW.node_id\n",
-            "  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE 0 AND EXISTS (SELECT 1 FROM unretired_leases WHERE node_id = NEW.node_id\n",
+            "  SELECT RAISE(ABORT, 'INVARIANT: expires_at must be > recorded_at')\n   WHERE NEW.expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);\n  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE EXISTS (SELECT 1 FROM unretired_leases WHERE node_id = NEW.node_id\n",
+            "  SELECT RAISE(ABORT, 'INVARIANT: expires_at must be > recorded_at')\n   WHERE NEW.expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);\n  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE 0 AND EXISTS (SELECT 1 FROM unretired_leases WHERE node_id = NEW.node_id\n",
         ),
         (
             "reserved rule dropped",
