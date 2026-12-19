@@ -4,7 +4,7 @@
 
 The library stores an append-only graph in SQLite.
 
-A store file uses format 7. `open` refuses a store of another format.
+A store file uses format 7. `open` rejects a store of another format.
 
 Read the usage guide in [docs/guide.md](docs/guide.md).
 
