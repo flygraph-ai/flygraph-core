@@ -347,8 +347,8 @@ const Q_LAST: &str = "SELECT event_id, recorded_at FROM events ORDER BY event_id
 const Q_EVENT: &str = "INSERT INTO events (event_id, recorded_at) VALUES (?1, ?2)";
 const Q_EVENT1: &str = "INSERT INTO events (event_id, recorded_at) SELECT e.event_id + 1, MAX(e.recorded_at, ?1) \
      FROM (SELECT event_id, recorded_at FROM events ORDER BY event_id DESC LIMIT 1) e RETURNING event_id";
-const Q_ADDK: &str = "INSERT INTO vocabulary (kind, event_id, version) VALUES (?1, ?2, 1 + (SELECT version FROM vocabulary_version))";
-const Q_RETK: &str = "INSERT INTO vocabulary_retirements (kind, event_id, version) VALUES (?1, ?2, 1 + (SELECT version FROM vocabulary_version))";
+const Q_ADDK: &str = "INSERT INTO vocabulary (event_id, kind, action, version) VALUES (?2, ?1, 'add', 1 + (SELECT version FROM vocabulary_version))";
+const Q_RETK: &str = "INSERT INTO vocabulary (event_id, kind, action, version) VALUES (?2, ?1, 'retire', 1 + (SELECT version FROM vocabulary_version))";
 const Q_NODE: &str = "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (?1, ?2, ?3, ?4)";
 const Q_EDGE: &str = "INSERT INTO edges (event_id, edge_id, src_node_id, dst_node_id, kind) VALUES (?1, ?2, ?3, ?4, ?5)";
 const Q_LEASE: &str = "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, ?3, ?4, 'flygraph:lease', ?5)";
@@ -1026,7 +1026,7 @@ fn measure_open(cfg: Cfg, dir: &str, stamped: &str, out: &mut Out) {
         let t = Instant::now();
         let c = Connection::open(&copy).unwrap();
         pragmas(&c, cfg);
-        assert_eq!(stamp(&c), (0x464C5947, 5));
+        assert_eq!(stamp(&c), (0x464C5947, 6));
         let d = ns(t);
         let _: i64 = c
             .query_row("SELECT recorded_at FROM event_clock", [], |r| r.get(0))
@@ -1425,16 +1425,16 @@ fn main() {
             run,
             &format!("history_{size}"),
             &format!(
-                "events={} kinds={} kind_retirements={} node_rows={} edge_rows={} claim_rows={} active_nodes={} active_edges={} active_claims={} db_bytes={} build_secs={:.1}",
+                "events={} kinds={} kind_retirements={} node_rows={} edge_rows={} claim_rows={} active_nodes={} active_edges={} unretired_leases={} db_bytes={} build_secs={:.1}",
                 cnt("events"),
-                cnt("vocabulary"),
-                cnt("vocabulary_retirements"),
+                cnt("(SELECT 1 FROM vocabulary WHERE action = 'add')"),
+                cnt("(SELECT 1 FROM vocabulary WHERE action = 'retire')"),
                 cnt("nodes"),
                 cnt("edges"),
                 cnt("claims"),
                 cnt("active_nodes"),
                 cnt("active_edges"),
-                cnt("active_claims"),
+                cnt("unretired_leases"),
                 bytes,
                 t.elapsed().as_secs_f64()
             ),

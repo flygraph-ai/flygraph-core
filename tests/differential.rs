@@ -816,8 +816,7 @@ fn rows<T>(
 }
 
 fn stored_vocab(raw: &Connection) -> Vec<oracle::VocabRow> {
-    let sql = "SELECT event_id, kind, 0, version FROM vocabulary \
-               UNION ALL SELECT event_id, kind, 1, version FROM vocabulary_retirements \
+    let sql = "SELECT event_id, kind, action = 'retire', version FROM vocabulary \
                ORDER BY 1 DESC, 2 ASC";
     rows(raw, sql, |row| {
         let retired: bool = row.get(2)?;

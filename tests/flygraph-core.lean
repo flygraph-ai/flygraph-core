@@ -293,8 +293,12 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
   | .recordNode nid k val =>
     if !s.kindActive k then
       .error (.invariantViolation "INVARIANT: kind unknown or retired")
+    else if k == kLease then
+      .error (.invariantViolation "INVARIANT: flygraph:lease cannot label a node or an edge")
     else if s.nodeRetired nid then
       .error (.invariantViolation "INVARIANT: node is permanently retired")
+    else if k == kRetired && !s.nodeExists nid then
+      .error (.notFound "NOT_FOUND: cannot retire unknown node")
     else if k == kRetired && val.isSome then
       .error (.invariantViolation "INVARIANT: node retirement value must be None")
     else
@@ -304,6 +308,8 @@ def step (s : GraphState) (now : Timestamp) (op : WriteOp) :
   | .recordEdge eid src dst k =>
     if !s.kindActive k then
       .error (.invariantViolation "INVARIANT: kind unknown or retired")
+    else if k == kLease then
+      .error (.invariantViolation "INVARIANT: flygraph:lease cannot label a node or an edge")
     else if s.edgeRetired eid then
       .error (.invariantViolation "INVARIANT: edge is permanently retired")
     else if !s.nodeExists src || !s.nodeExists dst then
@@ -640,6 +646,8 @@ theorem step_preserves_wellFormed
     dsimp only at hstep
     split at hstep; · contradiction
     next hact =>
+      split at hstep; · contradiction
+      split at hstep; · contradiction
       split at hstep; · contradiction
       split at hstep; · contradiction
       simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
@@ -1007,12 +1015,15 @@ theorem step_preserves_latestRows
     split at hstep; · contradiction
     split at hstep; · contradiction
     split at hstep; · contradiction
+    split at hstep; · contradiction
+    split at hstep; · contradiction
     simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
     rcases hstep with ⟨rfl, rfl⟩
     exact ⟨hl.edgeTombstone, activeLease_same_claims s now _ _ _ hl.activeLease⟩
 
   | recordEdge edge src dst k =>
     dsimp only at hstep
+    split at hstep; · contradiction
     split at hstep; · contradiction
     split at hstep; · contradiction
     next hnotret =>
@@ -2807,7 +2818,8 @@ theorem step_keeps_reserved_rows
 theorem recordNode_ok_iff (s s' : GraphState) (now : Timestamp) (nid : NodeId) (k : Kind)
     (val : Option String) (eid : EventId) :
     step s now (.recordNode nid k val) = .ok (eid, s') ↔
-      s.kindActive k = true ∧ s.nodeRetired nid = false ∧ (k = kRetired → val = none) ∧
+      s.kindActive k = true ∧ k ≠ kLease ∧ s.nodeRetired nid = false ∧
+      (k = kRetired → s.nodeExists nid = true) ∧ (k = kRetired → val = none) ∧
       eid = s.lastEventId + 1 ∧
       s' = { s with
         events := nextEvent s now :: s.events
@@ -2820,31 +2832,63 @@ theorem recordNode_ok_iff (s s' : GraphState) (now : Timestamp) (nid : NodeId) (
     split at h; · contradiction
     next hact =>
       split at h; · contradiction
-      next hret =>
+      next hlease =>
         split at h; · contradiction
-        next hval =>
-          simp only [Except.ok.injEq, Prod.mk.injEq] at h
-          rcases h with ⟨rfl, rfl⟩
-          refine ⟨by simpa using hact, by simpa using hret, ?_, rfl, rfl⟩
-          intro hk
-          simpa [hk] using hval
-  · intro ⟨hact, hret, hval, he, hs⟩
+        next hret =>
+          split at h; · contradiction
+          next hexists =>
+            split at h; · contradiction
+            next hval =>
+              simp only [Except.ok.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨rfl, rfl⟩
+              refine ⟨by simpa using hact, ?_, by simpa using hret, ?_, ?_, rfl, rfl⟩
+              · intro hk
+                exact hlease (by simp [hk])
+              · intro hk
+                subst hk
+                cases hexn : s.nodeExists nid with
+                | true => rfl
+                | false =>
+                  exact absurd (by simp [hexn]) hexists
+              · intro hk
+                simpa [hk] using hval
+  · intro ⟨hact, hlease, hret, hexists, hval, he, hs⟩
     subst he hs
     by_cases hk : k = kRetired
-    · simp [step, nextEvent, hact, hret, hval hk]
-    · simp [step, nextEvent, hact, hret, hk]
+    · subst hk
+      have hnex : s.nodeExists nid = true := hexists rfl
+      have hvaln : val = none := hval rfl
+      have hnl : kRetired ≠ kLease := by decide
+      simp [step, nextEvent, hact, hnl, hret, hnex, hvaln]
+    · simp [step, nextEvent, hact, hlease, hret, hk]
 
 theorem recordNode_user_kind_ok (s : GraphState) (now : Timestamp) (nid : NodeId) (k : Kind)
     (val : Option String) (hact : s.kindActive k = true) (hres : isReserved k = false)
     (hret : s.nodeRetired nid = false) :
     ∃ s', step s now (.recordNode nid k val) = .ok (s.lastEventId + 1, s') :=
   ⟨_, (recordNode_ok_iff s _ now nid k val _).mpr
-    ⟨hact, hret, fun hk => absurd hk (not_reserved_not_seed k hres).2.1, rfl, rfl⟩⟩
+    ⟨hact, (not_reserved_not_seed k hres).2.2, hret,
+      fun hk => absurd hk (not_reserved_not_seed k hres).2.1,
+      fun hk => absurd hk (not_reserved_not_seed k hres).2.1, rfl, rfl⟩⟩
+
+theorem recordNode_lease_fails (s : GraphState) (now : Timestamp) (nid : NodeId)
+    (val : Option String) (hact : s.kindActive kLease = true) :
+    step s now (.recordNode nid kLease val) =
+      .error (.invariantViolation "INVARIANT: flygraph:lease cannot label a node or an edge") := by
+  simp [step, hact]
+
+theorem recordNode_retire_unknown_fails (s : GraphState) (now : Timestamp) (nid : NodeId)
+    (hact : s.kindActive kRetired = true) (hret : s.nodeRetired nid = false)
+    (hex : s.nodeExists nid = false) :
+    step s now (.recordNode nid kRetired none) =
+      .error (.notFound "NOT_FOUND: cannot retire unknown node") := by
+  have hlease : (kRetired == kLease) = false := by decide
+  simp [step, hact, hlease, hret, hex]
 
 theorem recordEdge_unretired_ok_iff (s s' : GraphState) (now : Timestamp) (x : EdgeId)
     (src dst : NodeId) (k : Kind) (eid : EventId) (hk : k ≠ kRetired) :
     step s now (.recordEdge x src dst k) = .ok (eid, s') ↔
-      s.kindActive k = true ∧ s.edgeRetired x = false ∧
+      s.kindActive k = true ∧ k ≠ kLease ∧ s.edgeRetired x = false ∧
       s.nodeActive src = true ∧ s.nodeActive dst = true ∧
       eid = s.lastEventId + 1 ∧
       s' = { s with
@@ -2858,23 +2902,27 @@ theorem recordEdge_unretired_ok_iff (s s' : GraphState) (now : Timestamp) (x : E
     split at h; · contradiction
     next hact =>
       split at h; · contradiction
-      next hret =>
+      next hlease =>
         split at h; · contradiction
-        next hex =>
+        next hret =>
           split at h; · contradiction
-          next hnr =>
-            split at h
-            · next hkr => exact absurd (by simpa using hkr) hk
-            · simp only [Except.ok.injEq, Prod.mk.injEq] at h
-              rcases h with ⟨rfl, rfl⟩
-              simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at hex hnr
-              refine ⟨by simpa using hact, by simpa using hret, ?_, ?_, rfl, rfl⟩
-              · simp [GraphState.nodeActive, hex.1, hnr.1]
-              · simp [GraphState.nodeActive, hex.2, hnr.2]
-  · intro ⟨hact, hret, hsrc, hdst, he, hs⟩
+          next hex =>
+            split at h; · contradiction
+            next hnr =>
+              split at h
+              · next hkr => exact absurd (by simpa using hkr) hk
+              · simp only [Except.ok.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, rfl⟩
+                simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at hex hnr
+                refine ⟨by simpa using hact, ?_, by simpa using hret, ?_, ?_, rfl, rfl⟩
+                · intro heq
+                  exact hlease (by simp [heq])
+                · simp [GraphState.nodeActive, hex.1, hnr.1]
+                · simp [GraphState.nodeActive, hex.2, hnr.2]
+  · intro ⟨hact, hlease, hret, hsrc, hdst, he, hs⟩
     subst he hs
     simp only [GraphState.nodeActive, Bool.and_eq_true, Bool.not_eq_true'] at hsrc hdst
-    simp [step, nextEvent, hact, hret, hsrc.1, hsrc.2, hdst.1, hdst.2, hk]
+    simp [step, nextEvent, hact, hlease, hret, hsrc.1, hsrc.2, hdst.1, hdst.2, hk]
 
 theorem recordEdge_user_kind_ok (s : GraphState) (now : Timestamp) (x : EdgeId)
     (src dst : NodeId) (k : Kind) (hact : s.kindActive k = true) (hres : isReserved k = false)
@@ -2882,7 +2930,13 @@ theorem recordEdge_user_kind_ok (s : GraphState) (now : Timestamp) (x : EdgeId)
     (hdst : s.nodeActive dst = true) :
     ∃ s', step s now (.recordEdge x src dst k) = .ok (s.lastEventId + 1, s') :=
   ⟨_, (recordEdge_unretired_ok_iff s _ now x src dst k _ (not_reserved_not_seed k hres).2.1).mpr
-    ⟨hact, hret, hsrc, hdst, rfl, rfl⟩⟩
+    ⟨hact, (not_reserved_not_seed k hres).2.2, hret, hsrc, hdst, rfl, rfl⟩⟩
+
+theorem recordEdge_lease_fails (s : GraphState) (now : Timestamp) (eid : EdgeId)
+    (src dst : NodeId) (hact : s.kindActive kLease = true) :
+    step s now (.recordEdge eid src dst kLease) =
+      .error (.invariantViolation "INVARIANT: flygraph:lease cannot label a node or an edge") := by
+  simp [step, hact]
 
 theorem addKind_then_recordNode (s s' : GraphState) (now now' : Timestamp) (k : Kind)
     (eid : EventId) (h : step s now (.addKind k) = .ok (eid, s')) (nid : NodeId)
@@ -2983,7 +3037,7 @@ theorem recordNode_unretired_activeNodes (s s' : GraphState) (now : Timestamp) (
     r ∈ s'.activeNodes ↔
       r = { eventId := eid, nodeId := nid, kind := k, value := val } ∨
       (r ∈ s.activeNodes ∧ ¬(r.nodeId = nid ∧ r.kind = k)) := by
-  have ⟨_, hret, _, he, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  have ⟨_, _, hret, _, _, he, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
   subst he hs
   exact activeNodes_cons s _ _ rfl (fun n => by simp [GraphState.nodeRetired, hk]) hret r
 
@@ -2992,7 +3046,7 @@ theorem recordNode_unretired_nodeActive (s s' : GraphState) (now : Timestamp) (n
     (h : step s now (.recordNode nid k val) = .ok (eid, s')) (hk : k ≠ kRetired) :
     s'.nodeActive nid = true ∧ (∀ n, s'.nodeRetired n = s.nodeRetired n) ∧
       ∀ n, s.nodeActive n = true → s'.nodeActive n = true := by
-  have ⟨_, hret, _, he, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  have ⟨_, _, hret, _, _, he, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
   subst he hs
   have hre : ∀ n, ({ s with
       events := nextEvent s now :: s.events
@@ -3013,7 +3067,7 @@ theorem recordNode_unretired_activeEdges (s s' : GraphState) (now : Timestamp) (
     (h : step s now (.recordNode nid k val) = .ok (eid, s')) (hk : k ≠ kRetired) (e : EdgeRow)
     (he : e ∈ s.activeEdges) : e ∈ s'.activeEdges := by
   have hna := (recordNode_unretired_nodeActive s s' now nid k val eid h hk).2.2
-  have ⟨_, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  have ⟨_, _, _, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
   exact activeEdges_mono s s' (by rw [hs]) hna e he
 
 theorem recordEdge_nodes_unchanged (s s' : GraphState) (now : Timestamp) (x : EdgeId)
@@ -3046,7 +3100,7 @@ theorem recordEdge_unretired_activeEdges (s s' : GraphState) (now : Timestamp) (
       r = { eventId := eid, edgeId := x, srcNodeId := src, dstNodeId := dst, kind := k } ∨
       (r ∈ s.activeEdges ∧ r.edgeId ≠ x) := by
   have hna := (recordEdge_nodes_unchanged s s' now x src dst k eid h).2.2
-  have ⟨_, hret, hsrc, hdst, he, hs⟩ :=
+  have ⟨_, _, hret, hsrc, hdst, he, hs⟩ :=
     (recordEdge_unretired_ok_iff s s' now x src dst k eid hk).mp h
   subst he
   exact activeEdges_cons s s' _ (by rw [hs]) hk hna hret hsrc hdst r
@@ -3064,7 +3118,7 @@ theorem recordNode_unretired_keepsActive (s s' : GraphState) (now : Timestamp) (
     (h : step s now (.recordNode nid k val) = .ok (eid, s')) (hk : k ≠ kRetired) :
     KeepsActive s s' := by
   have ⟨_, _, hna⟩ := recordNode_unretired_nodeActive s s' now nid k val eid h hk
-  have ⟨_, _, _, heid, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  have ⟨_, _, _, _, _, heid, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
   refine ⟨hna, ?_, ?_⟩
   · intro r hr
     by_cases hm : r.nodeId = nid ∧ r.kind = k
@@ -3081,7 +3135,7 @@ theorem recordEdge_unretired_keepsActive (s s' : GraphState) (now : Timestamp) (
     (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) (hk : k ≠ kRetired) :
     KeepsActive s s' := by
   have ⟨_, han, hna⟩ := recordEdge_nodes_unchanged s s' now x src dst k eid h
-  have ⟨_, _, _, _, heid, hs⟩ := (recordEdge_unretired_ok_iff s s' now x src dst k eid hk).mp h
+  have ⟨_, _, _, _, _, heid, hs⟩ := (recordEdge_unretired_ok_iff s s' now x src dst k eid hk).mp h
   refine ⟨fun n hn => (hna n).trans hn, fun r hr => Or.inl (han ▸ hr), ?_⟩
   intro e he
   by_cases hid : e.edgeId = x
@@ -3114,7 +3168,7 @@ theorem recordNode_tombstones_iff (s s' : GraphState) (now : Timestamp) (nid : N
     · rw [(recordNode_unretired_nodeActive s s' now nid k val eid h hk).1] at hna
       contradiction
   · intro hk
-    have ⟨_, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+    have ⟨_, _, _, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
     simp [GraphState.nodeActive, GraphState.nodeRetired, hs, hk]
 
 theorem recordEdge_tombstones_iff (s s' : GraphState) (now : Timestamp) (x : EdgeId)
@@ -3322,7 +3376,7 @@ theorem recordNode_untouched (s s' : GraphState) (now : Timestamp) (nid : NodeId
     (∀ n t, s'.leaseOn n t = s.leaseOn n (maxTs now t)) ∧
     (∀ n t, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n (maxTs now t)) ∧
     s'.activeClaims s'.lastRecordedAt = s.activeClaims (maxTs s.lastRecordedAt now) := by
-  have ⟨_, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
+  have ⟨_, _, _, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
   have hc : s'.claims = s.claims := by rw [hs]
   exact ⟨by rw [hs], by rw [hs], hc, step_keeps_lease_reads s s' now _ eid h hc⟩
 

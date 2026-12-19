@@ -570,9 +570,19 @@ pub fn step(
                     "INVARIANT: kind unknown or retired".into(),
                 ));
             }
+            if k == K_LEASE {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: flygraph:lease cannot label a node or an edge".into(),
+                ));
+            }
             if s.node_retired(&nid) {
                 return Err(StoreError::InvariantViolation(
                     "INVARIANT: node is permanently retired".into(),
+                ));
+            }
+            if k == K_RETIRED && !s.node_exists(&nid) {
+                return Err(StoreError::NotFound(
+                    "NOT_FOUND: cannot retire unknown node".into(),
                 ));
             }
             if k == K_RETIRED && val.is_some() {
@@ -600,6 +610,11 @@ pub fn step(
             if !s.kind_active(&k) {
                 return Err(StoreError::InvariantViolation(
                     "INVARIANT: kind unknown or retired".into(),
+                ));
+            }
+            if k == K_LEASE {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: flygraph:lease cannot label a node or an edge".into(),
                 ));
             }
             if s.edge_retired(&eid) {
@@ -1123,6 +1138,50 @@ mod tests {
         match err(&s, T0, node("n1", K_NODE, None)) {
             StoreError::InvariantViolation(m) => {
                 assert!(m.contains("permanently retired"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn lease_kind_cannot_label_a_node_or_an_edge() {
+        let mut s = with_kinds(&[K_NODE, K_LINK]);
+        ok(&mut s, T0, node("a", K_NODE, None));
+        ok(&mut s, T0, node("b", K_NODE, None));
+        match err(&s, T0, node("a", K_LEASE, Some("label"))) {
+            StoreError::InvariantViolation(m) => {
+                assert_eq!(
+                    m,
+                    "INVARIANT: flygraph:lease cannot label a node or an edge"
+                );
+            }
+            e => panic!("{e:?}"),
+        }
+        match err(&s, T0, edge("ab", "a", "b", K_LEASE)) {
+            StoreError::InvariantViolation(m) => {
+                assert_eq!(
+                    m,
+                    "INVARIANT: flygraph:lease cannot label a node or an edge"
+                );
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(s.active_nodes().iter().all(|row| row.kind != K_LEASE));
+        assert!(s.active_edges().is_empty());
+    }
+
+    #[test]
+    fn retiring_an_unknown_node_is_not_found() {
+        let s = with_kinds(&[K_NODE]);
+        match err(&s, T0, node("ghost", K_RETIRED, None)) {
+            StoreError::NotFound(m) => {
+                assert_eq!(m, "NOT_FOUND: cannot retire unknown node");
+            }
+            e => panic!("{e:?}"),
+        }
+        match err(&s, T0, node("ghost", K_RETIRED, Some("bye"))) {
+            StoreError::NotFound(m) => {
+                assert_eq!(m, "NOT_FOUND: cannot retire unknown node");
             }
             e => panic!("{e:?}"),
         }
