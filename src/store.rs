@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -244,23 +245,27 @@ pub struct GraphStore {
 impl GraphStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        refuse_short_header(path)?;
+        refuse_incomplete_header(path)?;
         let allow_create = !existing_nonempty(path);
-        Self::init(Connection::open(path).map_err(fail)?, allow_create)
+        let wait_for_peer = !allow_create && sqlite_header(path);
+        Self::init(
+            Connection::open(path).map_err(fail)?,
+            allow_create,
+            wait_for_peer,
+        )
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        Self::init(Connection::open_in_memory().map_err(fail)?, true)
+        Self::init(Connection::open_in_memory().map_err(fail)?, true, false)
     }
 
-    fn init(mut conn: Connection, allow_create: bool) -> Result<Self, StoreError> {
+    fn init(
+        mut conn: Connection,
+        allow_create: bool,
+        wait_for_peer: bool,
+    ) -> Result<Self, StoreError> {
         conn.busy_timeout(BUSY_TIMEOUT).map_err(fail)?;
-        let fresh = needs_schema(&conn)?;
-        if fresh && !allow_create {
-            return Err(StoreError::Storage(
-                "STORAGE: refusing to initialize a non-empty database file".into(),
-            ));
-        }
+        let fresh = ready_schema(&conn, allow_create, wait_for_peer)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(fail)?;
         conn.pragma_update(None, "synchronous", "FULL")
@@ -500,6 +505,10 @@ fn existing_nonempty(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
 fn refuse_short_header(path: &Path) -> Result<(), StoreError> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Ok(());
@@ -511,6 +520,78 @@ fn refuse_short_header(path: &Path) -> Result<(), StoreError> {
         )));
     }
     Ok(())
+}
+
+fn refuse_incomplete_header(path: &Path) -> Result<(), StoreError> {
+    let deadline = Instant::now() + WAL_DEADLINE;
+    let mut last_len = 0;
+    loop {
+        match refuse_short_header(path) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let len = file_len(path);
+                if Instant::now() < deadline && len > last_len {
+                    last_len = len;
+                    sleep(WAL_RETRY_PAUSE);
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn sqlite_header(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 16];
+    match file.read_exact(&mut magic) {
+        Ok(()) => magic == *b"SQLite format 3\0",
+        Err(_) => false,
+    }
+}
+
+fn ready_schema(
+    conn: &Connection,
+    allow_create: bool,
+    wait_for_peer: bool,
+) -> Result<bool, StoreError> {
+    let fresh = needs_schema(conn)?;
+    if !fresh || allow_create {
+        return Ok(fresh);
+    }
+    if !wait_for_peer {
+        return Err(StoreError::Storage(
+            "STORAGE: refusing to initialize a non-empty database file".into(),
+        ));
+    }
+    let deadline = Instant::now() + WAL_DEADLINE;
+    loop {
+        sleep(WAL_RETRY_PAUSE);
+        match needs_schema(conn) {
+            Ok(false) => return Ok(false),
+            Ok(true) if Instant::now() < deadline => {}
+            Ok(true) => {
+                return Err(StoreError::Storage(
+                    "STORAGE: refusing to initialize a non-empty database file".into(),
+                ));
+            }
+            Err(error) if Instant::now() < deadline && storage_busy(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn storage_busy(error: &StoreError) -> bool {
+    match error {
+        StoreError::Storage(message) => {
+            message.contains("database is locked") || message.contains("database is busy")
+        }
+        StoreError::InvariantViolation(_)
+        | StoreError::ClaimConflict(_)
+        | StoreError::NotFound(_) => false,
+    }
 }
 
 fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
