@@ -39,3 +39,7 @@ flamegraph.svg
 /fuzzer/target/
 
 /benches/target/
+
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/

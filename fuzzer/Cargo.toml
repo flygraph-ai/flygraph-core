@@ -4,12 +4,17 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lib]
+name = "flygraph_fuzzer"
+path = "src/lib.rs"
+
 [[bin]]
 name = "fuzzer"
-path = "fuzz.rs"
+path = "src/main.rs"
 
 [dependencies]
 flygraph-core = { path = ".." }
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+proptest = "1.12.0"
+arbitrary = { version = "1", features = ["derive"] }
 
 [workspace]

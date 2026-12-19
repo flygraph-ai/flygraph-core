@@ -1,0 +1,34 @@
+[package]
+name = "flygraph-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+flygraph-fuzzer = { path = "../fuzzer" }
+
+[[bin]]
+name = "graph_store_ops"
+path = "fuzz_targets/graph_store_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "graph_store_disk"
+path = "fuzz_targets/graph_store_disk.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
+
+[profile.release]
+opt-level = 3
+debug = true
