@@ -7,9 +7,10 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use flygraph_core::{
-    Change, ClaimRow, EdgeRow, EventId, GraphStore, NodeRow, Recorded, StoreError, Uuid,
+    Change, ClaimRow, EdgeRow, EventId, GraphStore, NodeRow, Recorded, StoreError, Uuid, VocabState,
 };
 use oracle::{GraphState, VocabAction, WriteOp, distinct_ids};
 use proptest::prelude::*;
@@ -22,9 +23,11 @@ use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state
 use rusqlite::{Connection, OpenFlags};
 
 const LEAN_SEQUENCES: usize = 512;
+const LEAN_STORE_SEQUENCES: usize = 64;
 const SEED_DIR: &str = "tests/proptest-regressions";
 const SEED_FILE: &str = "tests/proptest-regressions/differential.txt";
 const LEAN_CASE_FILE: &str = "tests/proptest-regressions/lean.txt";
+const LEAN_STORE_CASE_FILE: &str = "tests/proptest-regressions/lean-store.txt";
 
 const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const EDGES: [&str; 3] = ["e1", "e2", "e3"];
@@ -442,9 +445,8 @@ fn uuid(claim_id: &str) -> Uuid {
     Uuid::parse_str(claim_id).expect("generated claim ids are UUIDs")
 }
 
-fn run(store: &mut GraphStore, applied: &Applied) -> Result<EventId, StoreError> {
-    let now = applied.now;
-    match &applied.op {
+fn run_write(store: &mut GraphStore, now: i64, op: &WriteOp) -> Result<EventId, StoreError> {
+    match op {
         WriteOp::AddKind { kind } => store.add_kind(now, kind),
         WriteOp::RetireKind { kind } => store.retire_kind(now, kind),
         WriteOp::RecordNode {
@@ -478,6 +480,10 @@ fn run(store: &mut GraphStore, applied: &Applied) -> Result<EventId, StoreError>
             uuid(new_claim_id),
         ),
     }
+}
+
+fn run(store: &mut GraphStore, applied: &Applied) -> Result<EventId, StoreError> {
+    run_write(store, applied.now, &applied.op)
 }
 
 fn as_oracle_error(error: StoreError) -> oracle::StoreError {
@@ -1272,7 +1278,7 @@ fn lean_cases(seed: [u8; 32], keep: impl Fn(usize) -> bool, count: usize) -> Vec
     cases
 }
 
-fn saved_lean_case(line: &str) -> LeanCase {
+fn parse_saved_case(line: &str) -> ([u8; 32], usize) {
     let (hex, index) = line.split_once(' ').expect("a seed and an index");
     let index: usize = index.parse().expect("a sequence index");
     assert_eq!(hex.len(), 64, "a 32-byte seed");
@@ -1280,6 +1286,11 @@ fn saved_lean_case(line: &str) -> LeanCase {
     for (byte, at) in seed.iter_mut().zip((0..64).step_by(2)) {
         *byte = u8::from_str_radix(&hex[at..at + 2], 16).expect("a hex seed");
     }
+    (seed, index)
+}
+
+fn saved_lean_case(line: &str) -> LeanCase {
+    let (seed, index) = parse_saved_case(line);
     lean_cases(seed, |i| i == index, index + 1)
         .pop()
         .expect("the saved sequence")
@@ -1562,6 +1573,432 @@ impl Drop for LeanTraceBin {
     }
 }
 
+fn compiled_lean_bin() -> &'static LeanTraceBin {
+    static BIN: OnceLock<LeanTraceBin> = OnceLock::new();
+    BIN.get_or_init(LeanTraceBin::compile)
+}
+
+fn lean_steps_of(mut model: Model, steps: &[Step]) -> Vec<LeanStep> {
+    let mut lean_steps = Vec::new();
+    for step in steps {
+        model = Model::apply(model, step);
+        let applied = model.last.as_ref().expect("the model applied this step");
+        lean_steps.push(LeanStep {
+            reopen: applied.reopen,
+            now: applied.now,
+            probe: applied.probe,
+            op: applied.op.clone(),
+            query: applied.query.clone(),
+        });
+    }
+    lean_steps
+}
+
+fn store_input_cases(seed: [u8; 32], keep: impl Fn(usize) -> bool, count: usize) -> Vec<LeanCase> {
+    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &seed);
+    let mut runner = TestRunner::new_with_rng(Config::default(), rng);
+    let strategy = Model::sequential_strategy(1..80);
+    let mut cases = Vec::new();
+    for index in 0..count {
+        let (model, steps, _) = strategy
+            .new_tree(&mut runner)
+            .expect("a generated sequence")
+            .current();
+        if keep(index) {
+            cases.push(LeanCase {
+                seed,
+                index,
+                steps: lean_steps_of(model, &steps),
+                expected: Vec::new(),
+            });
+        }
+    }
+    cases
+}
+
+fn saved_store_case(line: &str) -> LeanCase {
+    let (seed, index) = parse_saved_case(line);
+    store_input_cases(seed, |i| i == index, index + 1)
+        .pop()
+        .expect("the saved sequence")
+}
+
+fn render_store_error(error: &StoreError) -> String {
+    let variant = match error {
+        StoreError::InvariantViolation(_) => "InvariantViolation",
+        StoreError::ClaimConflict(_) => "ClaimConflict",
+        StoreError::NotFound(_) => "NotFound",
+        StoreError::Storage(_) => "Storage",
+        _ => "Storage",
+    };
+    format!("error {variant} {error}")
+}
+
+fn render_store_node(row: &NodeRow) -> String {
+    let value = row
+        .value
+        .as_ref()
+        .map_or("none".to_string(), |v| format!("some {v}"));
+    format!(
+        "node {} {} {} {value}",
+        row.event_id.0, row.node_id, row.kind
+    )
+}
+
+fn render_store_edge(row: &EdgeRow) -> String {
+    format!(
+        "edge {} {} {} {} {}",
+        row.event_id.0, row.edge_id, row.src_node_id, row.dst_node_id, row.kind
+    )
+}
+
+fn render_store_claim(row: &ClaimRow) -> String {
+    let claim_id = row.claim_id.to_string();
+    format!(
+        "claim {} {claim_id} {} {} {} {}",
+        row.event_id.0, row.node_id, row.holder, row.kind, row.expires_at
+    )
+}
+
+fn render_store_change(change: &Change) -> String {
+    match change {
+        Change::Kind(row) => {
+            let action = if row.retired { "retire" } else { "add" };
+            format!(
+                "vocab {} {} {action} {}",
+                row.event_id.0, row.kind, row.version
+            )
+        }
+        Change::Node(row) => render_store_node(row),
+        Change::Edge(row) => render_store_edge(row),
+        Change::Claim(row) => render_store_claim(row),
+        _ => String::new(),
+    }
+}
+
+fn render_store_query_at(store: &GraphStore, query: &Query, now: i64, out: &mut Vec<String>) {
+    let lease = store.active_lease(&query.node, now).expect("active_lease");
+    out.push(format!(
+        "lease-on {now} {}",
+        render_found(lease, render_store_claim)
+    ));
+    let (all_of, none_of) = (kinds(&query.all_of), kinds(&query.none_of));
+    let unclaimed = store
+        .unclaimed_nodes(&all_of, &none_of, now, query.limit)
+        .expect("unclaimed_nodes");
+    out.extend(tagged(
+        &format!("unclaimed-nodes {now}"),
+        unclaimed,
+        render_store_node,
+    ));
+}
+
+fn render_store_query(store: &GraphStore, probe: i64, query: &Query, out: &mut Vec<String>) {
+    let node = query.node.as_str();
+    let edge = store.active_edge(&query.edge).expect("active_edge");
+    let (all_of, none_of) = (kinds(&query.all_of), kinds(&query.none_of));
+    let matching = store
+        .nodes_by_kinds(&all_of, &none_of, query.limit)
+        .expect("nodes_by_kinds");
+    out.extend(tagged(
+        "node-by-id",
+        store.active_node(node).expect("active_node"),
+        render_store_node,
+    ));
+    out.push(format!(
+        "edge-by-id {}",
+        render_found(edge, render_store_edge)
+    ));
+    out.extend(tagged("nodes-by-kinds", matching, render_store_node));
+    out.extend(tagged(
+        "edges-from",
+        store.edges_from(node).expect("edges_from"),
+        render_store_edge,
+    ));
+    out.extend(tagged(
+        "edges-to",
+        store.edges_to(node).expect("edges_to"),
+        render_store_edge,
+    ));
+    out.extend(tagged(
+        "node-history",
+        store.node_history(node).expect("node_history"),
+        |recorded| {
+            format!(
+                "{} {}",
+                recorded.recorded_at,
+                render_store_node(&recorded.row)
+            )
+        },
+    ));
+    out.extend(tagged(
+        "claim-history",
+        store.claim_history(node).expect("claim_history"),
+        |recorded| {
+            format!(
+                "{} {}",
+                recorded.recorded_at,
+                render_store_claim(&recorded.row)
+            )
+        },
+    ));
+    out.extend(tagged(
+        "events-after",
+        store
+            .events_after(EventId(query.after), query.limit)
+            .expect("events_after"),
+        |recorded| {
+            format!(
+                "{} {}",
+                recorded.recorded_at,
+                render_store_change(&recorded.row)
+            )
+        },
+    ));
+    let clock = store.last_recorded_at().expect("event_clock");
+    render_store_query_at(store, query, clock, out);
+    render_store_query_at(store, query, clock + probe, out);
+}
+
+fn render_store_reads(
+    store: &GraphStore,
+    last_event_id: i64,
+    probe: i64,
+    query: &Query,
+    out: &mut Vec<String>,
+) {
+    let clock = store.last_recorded_at().expect("event_clock");
+    let vocabulary: VocabState = store.vocabulary().expect("vocabulary");
+    out.push(format!(
+        "head {last_event_id} {clock} {}",
+        vocabulary.version
+    ));
+    out.push(format!("kinds {}", vocabulary.kinds.join(" ")));
+    out.extend(
+        store
+            .active_nodes()
+            .expect("active_nodes")
+            .iter()
+            .map(|row| format!("active {}", render_store_node(row))),
+    );
+    out.extend(
+        store
+            .active_edges()
+            .expect("active_edges")
+            .iter()
+            .map(|row| format!("active {}", render_store_edge(row))),
+    );
+    for now in [clock, clock + probe] {
+        out.extend(
+            store
+                .active_claims(now)
+                .expect("active_claims")
+                .iter()
+                .map(|row| format!("active {now} {}", render_store_claim(row))),
+        );
+    }
+    render_store_query(store, probe, query, out);
+}
+
+fn dump_store_rows(raw: &Connection, out: &mut Vec<String>) {
+    out.extend(rows(
+        raw,
+        "SELECT event_id, recorded_at FROM events ORDER BY event_id DESC",
+        |row| {
+            Ok(format!(
+                "event {} {}",
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?
+            ))
+        },
+    ));
+    out.extend(rows(
+        raw,
+        "SELECT event_id, kind, action, version FROM vocabulary ORDER BY 1 DESC, 2 ASC",
+        |row| {
+            Ok(format!(
+                "vocab {} {} {} {}",
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?
+            ))
+        },
+    ));
+    out.extend(rows(
+        raw,
+        "SELECT event_id, node_id, kind, value FROM nodes ORDER BY event_id DESC",
+        |row| {
+            let value: Option<String> = row.get(3)?;
+            let value = value.map_or("none".to_string(), |v| format!("some {v}"));
+            Ok(format!(
+                "node {} {} {} {value}",
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?
+            ))
+        },
+    ));
+    out.extend(rows(
+        raw,
+        "SELECT event_id, edge_id, src_node_id, dst_node_id, kind FROM edges \
+         ORDER BY event_id DESC",
+        |row| {
+            Ok(format!(
+                "edge {} {} {} {} {}",
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?
+            ))
+        },
+    ));
+    out.extend(rows(
+        raw,
+        "SELECT event_id, claim_id, node_id, holder, kind, expires_at FROM claims \
+         ORDER BY event_id DESC, kind ASC",
+        |row| {
+            Ok(format!(
+                "claim {} {} {} {} {} {}",
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?
+            ))
+        },
+    ));
+    out.push("end".to_string());
+}
+
+fn push_store_write(
+    store: &mut GraphStore,
+    last_event_id: &mut i64,
+    step: &LeanStep,
+    out: &mut Vec<String>,
+) {
+    match run_write(store, step.now, &step.op) {
+        Ok(event_id) => {
+            *last_event_id = event_id.0;
+            out.push(format!("ok {}", event_id.0));
+        }
+        Err(error) => out.push(render_store_error(&error)),
+    }
+    render_store_reads(store, *last_event_id, step.probe, &step.query, out);
+}
+
+fn replay_memory_store(steps: &[LeanStep]) -> Vec<String> {
+    let mut store = GraphStore::open_in_memory().expect("open_in_memory");
+    let mut last_event_id = 1;
+    let mut out = Vec::new();
+    render_store_reads(&store, last_event_id, 0, &Query::first(), &mut out);
+    for step in steps {
+        push_store_write(&mut store, &mut last_event_id, step, &mut out);
+    }
+    out
+}
+
+fn open_disk_store() -> DiskStore {
+    let dir = TempDir::new();
+    let store = GraphStore::open(dir.db()).expect("open");
+    let raw =
+        Connection::open_with_flags(dir.db(), OpenFlags::SQLITE_OPEN_READ_ONLY).expect("raw open");
+    DiskStore { store, raw, dir }
+}
+
+fn replay_disk_store(steps: &[LeanStep]) -> Vec<String> {
+    let mut disk = open_disk_store();
+    let mut last_event_id = 1;
+    let mut out = Vec::new();
+    render_store_reads(&disk.store, last_event_id, 0, &Query::first(), &mut out);
+    for step in steps {
+        if step.reopen {
+            drop(disk.store);
+            disk.store = GraphStore::open(disk.dir.db()).expect("re-open");
+        }
+        push_store_write(&mut disk.store, &mut last_event_id, step, &mut out);
+    }
+    dump_store_rows(&disk.raw, &mut out);
+    out
+}
+
+fn lean_store_cases() -> Vec<LeanCase> {
+    let mut cases: Vec<LeanCase> = saved_lines(LEAN_STORE_CASE_FILE)
+        .iter()
+        .map(|line| saved_store_case(line))
+        .collect();
+    cases.extend(store_input_cases(
+        fresh_seed(),
+        |_| true,
+        LEAN_STORE_SEQUENCES,
+    ));
+    cases
+}
+
+fn split_lean_traces(got: Vec<String>) -> Vec<Vec<String>> {
+    got.split_inclusive(|line| line == "end")
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
+fn reads_before_state(trace: &[String]) -> &[String] {
+    match trace.iter().position(|line| line.starts_with("event ")) {
+        Some(at) => &trace[..at],
+        None => trace,
+    }
+}
+
+fn first_diff(left: &[String], right: &[String]) -> usize {
+    (0..left.len().max(right.len()))
+        .find(|&i| left.get(i) != right.get(i))
+        .expect("a differing line")
+}
+
+fn assert_store_traces(
+    cases: &[LeanCase],
+    lean_traces: &[Vec<String>],
+    store_traces: &[Vec<String>],
+    public_only: bool,
+) {
+    assert_eq!(
+        lean_traces.len(),
+        cases.len(),
+        "one Lean trace per sequence"
+    );
+    assert_eq!(
+        store_traces.len(),
+        cases.len(),
+        "one GraphStore trace per sequence"
+    );
+    let diverged = cases.iter().enumerate().find(|(index, _)| {
+        let lean = if public_only {
+            reads_before_state(&lean_traces[*index])
+        } else {
+            lean_traces[*index].as_slice()
+        };
+        lean != store_traces[*index].as_slice()
+    });
+    if let Some((index, case)) = diverged {
+        save_line(LEAN_STORE_CASE_FILE, &case.saved_as());
+        let lean = if public_only {
+            reads_before_state(&lean_traces[index])
+        } else {
+            lean_traces[index].as_slice()
+        };
+        let store = store_traces[index].as_slice();
+        let line = first_diff(lean, store);
+        panic!(
+            "Lean and GraphStore diverge at trace line {line} of sequence {}, saved in {LEAN_STORE_CASE_FILE}:\n  lean:  {:?}\n  store: {:?}\nsteps (reopen, now, probe, op, query):\n{:#?}",
+            case.saved_as(),
+            lean.get(line),
+            store.get(line),
+            case.steps
+        );
+    }
+}
+
 #[test]
 fn lean_model_agrees_with_oracle() {
     let mut cases: Vec<LeanCase> = saved_lines(LEAN_CASE_FILE)
@@ -1569,7 +2006,7 @@ fn lean_model_agrees_with_oracle() {
         .map(|line| saved_lean_case(line))
         .collect();
     cases.extend(lean_cases(fresh_seed(), |_| true, LEAN_SEQUENCES));
-    let lean = LeanTraceBin::compile();
+    let lean = compiled_lean_bin();
     let got = lean.run(&encode_batch(&cases));
     let traces: Vec<&[String]> = got.split_inclusive(|line| line == "end").collect();
     assert_eq!(traces.len(), cases.len(), "one trace per sequence");
@@ -1590,6 +2027,28 @@ fn lean_model_agrees_with_oracle() {
             case.steps
         );
     }
+}
+
+#[test]
+fn lean_model_agrees_with_disk_store() {
+    let cases = lean_store_cases();
+    let lean_traces = split_lean_traces(compiled_lean_bin().run(&encode_batch(&cases)));
+    let store_traces: Vec<Vec<String>> = cases
+        .iter()
+        .map(|case| replay_disk_store(&case.steps))
+        .collect();
+    assert_store_traces(&cases, &lean_traces, &store_traces, false);
+}
+
+#[test]
+fn lean_model_agrees_with_memory_store() {
+    let cases = lean_store_cases();
+    let lean_traces = split_lean_traces(compiled_lean_bin().run(&encode_batch(&cases)));
+    let store_traces: Vec<Vec<String>> = cases
+        .iter()
+        .map(|case| replay_memory_store(&case.steps))
+        .collect();
+    assert_store_traces(&cases, &lean_traces, &store_traces, true);
 }
 
 prop_state_machine! {
