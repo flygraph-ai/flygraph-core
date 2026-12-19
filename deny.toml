@@ -1,0 +1,16 @@
+[advisories]
+yanked = "deny"
+
+[licenses]
+include-dev = true
+unused-allowed-license = "deny"
+allow = [
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

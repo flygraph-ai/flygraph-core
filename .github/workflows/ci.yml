@@ -16,11 +16,17 @@ jobs:
       - name: Zero-comment check
         run: python3 .github/zero_comments.py
   rust:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        rust: ["1.89", "stable"]
+        include:
+          - os: ubuntu-latest
+            rust: "1.89"
+          - os: ubuntu-latest
+            rust: stable
+          - os: macos-latest
+            rust: stable
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -53,13 +59,13 @@ jobs:
       - name: cargo clippy
         run: |
           if [ "${{ matrix.rust }}" = "stable" ]; then
-            cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+            cargo clippy --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
           else
-            cargo clippy --all-targets -- -D warnings -W clippy::cognitive_complexity
+            cargo clippy --locked --all-targets -- -D warnings -W clippy::cognitive_complexity
             cargo clippy --locked -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
           fi
-      - name: cargo test
-        run: cargo test
+      - name: cargo test --locked
+        run: cargo test --locked
       - name: lean model
         run: |
           silent() {
@@ -71,9 +77,6 @@ jobs:
             fi
           }
           silent lean tests/flygraph-core.lean
-      - name: cargo package --list
-        run: |
-          cargo package --list | grep -F -x 'src/schema.sql'
       - name: fuzzer checks
         run: |
           cargo check --locked --manifest-path fuzzer/Cargo.toml
@@ -84,7 +87,122 @@ jobs:
         run: |
           cargo check --locked --manifest-path benches/Cargo.toml
           cargo fmt --check --manifest-path benches/Cargo.toml
-          cargo clippy --all-targets --manifest-path benches/Cargo.toml -- -D warnings
+          cargo clippy --locked --all-targets --manifest-path benches/Cargo.toml -- -D warnings
+      - name: packaging
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: |
+          cargo publish --dry-run --locked
+          list=$(cargo package --list --locked)
+          printf '%s\n' "$list"
+          printf '%s\n' "$list" | grep -F -x 'src/schema.sql'
+          printf '%s\n' "$list" | grep -F -x 'docs/guide.md'
+          for banned in tests/ fuzzer/ fuzz/ benches/ .github/ deny.toml AGENTS.md CLAUDE.md clippy.toml lean-toolchain; do
+            if printf '%s\n' "$list" | grep -F "$banned"; then
+              printf 'packaged unexpected path matching %s\n' "$banned" >&2
+              exit 1
+            fi
+          done
+      - name: downstream consumer
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: |
+          pkg="$PWD/target/package/flygraph-core-0.7.0"
+          test -d "$pkg"
+          tmp=$(mktemp -d)
+          cleanup() { rm -rf "$tmp"; }
+          trap cleanup EXIT
+          cat > "$tmp/Cargo.toml" <<EOF
+          [package]
+          name = "flygraph-consumer"
+          version = "0.0.0"
+          edition = "2024"
+          publish = false
+
+          [dependencies]
+          flygraph-core = { path = "$pkg" }
+          EOF
+          mkdir -p "$tmp/src"
+          cat > "$tmp/src/main.rs" <<'EOF'
+          use flygraph_core::{EventId, GraphStore, StoreError, Uuid};
+
+          fn main() -> Result<(), StoreError> {
+              let mut memory = GraphStore::open_in_memory()?;
+              memory.add_kind(10, "node")?;
+              memory.add_kind(10, "link")?;
+              memory.record_node(10, "a", "node", Some("alpha"))?;
+              memory.record_node(10, "b", "node", None)?;
+              memory.record_edge(10, "ab", "a", "b", "link")?;
+              let first = Uuid::new_v4();
+              let acquired = memory.acquire_claim(10, "a", "alice", 40, first)?;
+              let second = Uuid::new_v4();
+              let transferred = memory.transfer_claim(20, first, "bob", 50, second)?;
+              memory.retire_claim(30, second)?;
+              assert_eq!(memory.last_recorded_at()?, 30);
+              assert_eq!(memory.vocabulary()?.version, 3);
+              assert_eq!(memory.active_nodes()?.len(), 2);
+              assert_eq!(memory.active_edges()?.len(), 1);
+              assert!(memory.active_claims(30)?.is_empty());
+              assert_eq!(memory.active_node("a")?.len(), 1);
+              assert_eq!(memory.active_edge("ab")?.map(|edge| edge.edge_id), Some("ab".into()));
+              assert_eq!(memory.active_lease("a", 30)?, None);
+              assert_eq!(memory.nodes_by_kinds(&["node"], &[], u32::MAX)?.len(), 2);
+              assert_eq!(memory.unclaimed_nodes(&["node"], &[], 30, u32::MAX)?.len(), 2);
+              assert_eq!(memory.edges_from("a")?.len(), 1);
+              assert_eq!(memory.edges_to("b")?.len(), 1);
+              assert_eq!(memory.node_history("a")?.len(), 1);
+              assert_eq!(memory.claim_history("a")?.len(), 4);
+              let events = memory.events_after(EventId(0), u32::MAX)?;
+              assert_eq!(events[0].event_id, EventId(1));
+              assert_eq!(acquired.to_string(), "7");
+              assert_eq!(transferred.to_string(), "8");
+              let reserved = memory.add_kind(30, "flygraph:mine").unwrap_err();
+              assert_eq!(
+                  reserved,
+                  StoreError::InvariantViolation("INVARIANT: kind name is reserved".into())
+              );
+              let dir = std::env::temp_dir().join(format!("flygraph-consumer-{}", Uuid::new_v4()));
+              std::fs::create_dir_all(&dir).map_err(|err| StoreError::Storage(err.to_string()))?;
+              let path = dir.join("graph.db");
+              let mut disk = GraphStore::open(&path)?;
+              disk.add_kind(1, "node")?;
+              disk.record_node(1, "n", "node", None)?;
+              drop(disk);
+              let disk = GraphStore::open(&path)?;
+              assert_eq!(disk.active_nodes()?.len(), 1);
+              drop(disk);
+              std::fs::remove_dir_all(&dir).map_err(|err| StoreError::Storage(err.to_string()))?;
+              Ok(())
+          }
+          EOF
+          cargo run --manifest-path "$tmp/Cargo.toml"
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Install cargo-semver-checks
+        run: cargo install cargo-semver-checks --locked
+      - name: cargo semver-checks
+        run: |
+          latest_tag=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+          if [ -n "$latest_tag" ]; then
+            cargo semver-checks --baseline-rev "$latest_tag"
+          else
+            printf 'no v* release tag yet; skipping semver baseline\n'
+          fi
   fuzz:
     runs-on: ubuntu-latest
     steps:
