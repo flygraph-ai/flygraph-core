@@ -1622,7 +1622,7 @@ fn negative_events_after_and_long_filters_agree_with_oracle() {
                 node: "a".into(),
                 edge: "e1".into(),
                 all_of: vec!["node".into(), "task".into(), "node".into(), "note".into()],
-                none_of: vec!["tag".into(), "tag".into(), "missing".into()],
+                none_of: vec!["tag".into(), "task".into(), "tag".into(), "missing".into()],
                 limit,
                 after,
             };

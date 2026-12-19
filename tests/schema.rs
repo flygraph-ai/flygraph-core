@@ -1223,43 +1223,62 @@ fn transfer_of_an_expired_lease_is_rejected() {
     );
 }
 
-#[test]
-fn graphstore_open_enables_foreign_keys() {
-    let dir = TempDir::new();
-    let store = GraphStore::open(dir.db()).expect("open");
-    assert_eq!(store.vocabulary().expect("vocabulary").version, 1);
-    let conn = Connection::open(dir.db()).expect("raw");
-    conn.pragma_update(None, "foreign_keys", "ON").expect("fk");
-    assert_eq!(scalar(&conn, "PRAGMA foreign_keys"), 1);
-    assert_eq!(
-        scalar(
-            &conn,
-            "SELECT COUNT(*) FROM pragma_foreign_key_list('nodes')"
-        ),
-        2
-    );
-    let orphan = "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (99, 'z', 'flygraph:retired', NULL)";
-    assert!(conn.execute_batch(orphan).is_err());
-    drop(store);
+fn foreign_keys(conn: &Connection, table: &str) -> Vec<(String, String, String)> {
+    let sql = format!("SELECT \"table\", \"from\", \"to\" FROM pragma_foreign_key_list('{table}')");
+    let mut statement = conn.prepare(&sql).expect("foreign key list");
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("foreign key rows");
+    let mut keys: Vec<(String, String, String)> =
+        rows.map(|row| row.expect("foreign key")).collect();
+    keys.sort();
+    keys
 }
 
 #[test]
-fn concurrent_transfers_and_retirements_are_serialized() {
+fn schema_enforces_foreign_keys() {
     let dir = TempDir::new();
-    let path = dir.db();
-    let mut setup = GraphStore::open(&path).expect("open");
-    setup.add_kind(1, "node").expect("add_kind");
-    setup.record_node(1, "n", "node", None).expect("node");
-    let original = Uuid::new_v4();
-    setup
-        .acquire_claim(1, "n", "alice", 1000, original)
-        .expect("claim");
-    drop(setup);
+    populate(&dir.db());
+    let conn = raw(&dir.db());
+    assert_eq!(
+        foreign_keys(&conn, "vocabulary"),
+        [("events".into(), "event_id".into(), "event_id".into())]
+    );
+    assert_eq!(
+        foreign_keys(&conn, "vocabulary_retirements"),
+        [
+            ("events".into(), "event_id".into(), "event_id".into()),
+            ("vocabulary".into(), "kind".into(), "kind".into()),
+        ]
+    );
+    let row_keys = [
+        ("events".into(), "event_id".into(), "event_id".into()),
+        ("vocabulary".into(), "kind".into(), "kind".into()),
+    ];
+    assert_eq!(foreign_keys(&conn, "nodes"), row_keys);
+    assert_eq!(foreign_keys(&conn, "edges"), row_keys);
+    assert_eq!(foreign_keys(&conn, "claims"), row_keys);
+    let orphan =
+        "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (99, 'z', 'node', NULL)";
+    match conn.execute_batch(orphan) {
+        Err(rusqlite::Error::SqliteFailure(code, Some(message))) => {
+            assert_eq!(code.code, ErrorCode::ConstraintViolation, "{orphan}");
+            assert_eq!(message, "FOREIGN KEY constraint failed");
+        }
+        other => panic!("expected FOREIGN KEY failure from `{orphan}`, got {other:?}"),
+    }
+    conn.pragma_update(None, "foreign_keys", "OFF")
+        .expect("fk off");
+    conn.execute_batch(orphan)
+        .expect("orphan insert succeeds with foreign keys off");
+}
+
+fn race_claim_endings(path: &Path, original: Uuid) -> Vec<Result<i64, StoreError>> {
     let start = Barrier::new(WRITERS);
-    let results: Vec<Result<i64, StoreError>> = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let workers: Vec<_> = (0..WRITERS)
             .map(|writer| {
-                let (path, start) = (&path, &start);
+                let (path, start) = (path, &start);
                 scope.spawn(move || {
                     let mut store = GraphStore::open(path).expect("open");
                     start.wait();
@@ -1277,13 +1296,68 @@ fn concurrent_transfers_and_retirements_are_serialized() {
             .into_iter()
             .map(|worker| worker.join().expect("writer"))
             .collect()
-    });
+    })
+}
+
+fn history_kinds(store: &GraphStore) -> Vec<String> {
+    store
+        .claim_history("n")
+        .expect("history")
+        .into_iter()
+        .map(|recorded| recorded.row.kind)
+        .collect()
+}
+
+fn assert_transferred_claim(store: &GraphStore, original: Uuid, successor: Uuid) {
+    let history = store.claim_history("n").expect("history");
+    assert_eq!(
+        history_kinds(store),
+        ["flygraph:lease", "flygraph:retired", "flygraph:lease"]
+    );
+    assert_eq!(history[0].row.claim_id, successor);
+    assert_eq!(history[0].row.holder, "bob");
+    assert_eq!(history[1].row.claim_id, original);
+    assert_eq!(history[2].row.claim_id, original);
+    assert_eq!(history[2].row.holder, "alice");
+}
+
+fn assert_retired_claim(store: &GraphStore, original: Uuid) {
+    let history = store.claim_history("n").expect("history");
+    assert_eq!(history_kinds(store), ["flygraph:retired", "flygraph:lease"]);
+    assert_eq!(history[0].row.claim_id, original);
+    assert_eq!(history[1].row.claim_id, original);
+    assert_eq!(history[1].row.holder, "alice");
+}
+
+fn assert_claim_end_state(store: &GraphStore, original: Uuid) {
+    match store.active_lease("n", 2).expect("lease") {
+        Some(lease) => {
+            assert_eq!(lease.node_id, "n");
+            assert_eq!(lease.holder, "bob");
+            assert_ne!(lease.claim_id, original);
+            assert_transferred_claim(store, original, lease.claim_id);
+        }
+        None => assert_retired_claim(store, original),
+    }
+}
+
+#[test]
+fn concurrent_transfers_and_retirements_are_serialized() {
+    let dir = TempDir::new();
+    let path = dir.db();
+    let mut setup = GraphStore::open(&path).expect("open");
+    setup.add_kind(1, "node").expect("add_kind");
+    setup.record_node(1, "n", "node", None).expect("node");
+    let original = Uuid::new_v4();
+    setup
+        .acquire_claim(1, "n", "alice", 1000, original)
+        .expect("claim");
+    drop(setup);
+    let results = race_claim_endings(&path, original);
     let wins = results.iter().filter(|result| result.is_ok()).count();
     assert_eq!(wins, 1, "one writer retires or transfers the live claim");
     let store = GraphStore::open(&path).expect("re-open");
-    assert!(store.active_lease("n", 2).expect("lease").is_none() || wins == 1);
-    let history = store.claim_history("n").expect("history");
-    assert!(history.len() >= 2);
+    assert_claim_end_state(&store, original);
 }
 
 #[test]

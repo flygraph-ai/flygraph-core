@@ -965,7 +965,12 @@ fn measure_reads(env: &Env, out: &mut Out) {
                 rows.len()
             }
         });
-        out.lat("read", name, "", &mut v, Some(rows));
+        let variant = if env.cfg == Cfg::Mem {
+            "wal_on_disk"
+        } else {
+            ""
+        };
+        out.lat("read", name, variant, &mut v, Some(rows));
     }
     if env.cfg == Cfg::Mem {
         rm(&path);

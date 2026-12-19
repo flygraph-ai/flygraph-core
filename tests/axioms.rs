@@ -6,16 +6,21 @@ const SOURCES: [&str; 2] = [
     include_str!("flygraph-core-trace.lean"),
 ];
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-const KEYWORDS: [&str; 9] = [
-    "theorem", "def", "abbrev", "lemma", "instance", "opaque", "example", "partial", "unsafe",
+const KEYWORDS: [&str; 6] = ["theorem", "def", "abbrev", "lemma", "instance", "opaque"];
+const FORBIDDEN: [&str; 8] = [
+    "axiom",
+    "sorry",
+    "admit",
+    "implemented_by",
+    "extern",
+    "partial",
+    "unsafe",
+    "example",
 ];
-const FORBIDDEN: [&str; 5] = ["axiom", "sorry", "admit", "implemented_by", "extern"];
-const MODIFIERS: [&str; 8] = [
+const MODIFIERS: [&str; 6] = [
     "private",
     "protected",
     "noncomputable",
-    "partial",
-    "unsafe",
     "scoped",
     "local",
     "public",
@@ -55,9 +60,6 @@ fn declared(line: &str) -> Option<(&str, &str)> {
     let line = strip_modifiers(line);
     let (keyword, rest) = line.split_once(' ').unwrap_or((line, ""));
     let keyword = KEYWORDS.iter().find(|known| **known == keyword)?;
-    if *keyword == "example" {
-        return Some((keyword, ""));
-    }
     let name = rest
         .trim_start()
         .split(|c: char| c.is_whitespace() || "(:{[".contains(c))
@@ -144,38 +146,24 @@ fn assert_declarations_recognised(declarations: &[(&str, &str)]) {
             .filter(|word| *word == keyword)
             .count();
         let found = declarations.iter().filter(|(k, _)| *k == keyword).count();
-        if matches!(keyword, "lemma" | "instance" | "opaque" | "example") {
+        if matches!(keyword, "lemma" | "instance" | "opaque") {
             assert_eq!(found, written, "a {keyword} was not recognised");
-            continue;
-        }
-        if matches!(keyword, "partial" | "unsafe") {
-            let as_modifier = source_lines()
-                .filter(|line| {
-                    let trimmed = strip_attrs(line);
-                    trimmed.starts_with(&format!("{keyword} "))
-                        || trimmed.starts_with(&format!("private {keyword} "))
-                })
-                .count();
-            assert_eq!(
-                as_modifier, written,
-                "a {keyword} was not recognised as a declaration modifier"
-            );
             continue;
         }
         assert!(found > 0, "no {keyword} found");
         assert_eq!(found, written, "a {keyword} was not recognised");
+    }
+    for (keyword, name) in declarations {
+        assert!(!name.is_empty(), "unnamed {keyword} declaration");
     }
 }
 
 fn assert_standard_axioms(declarations: &[(&str, &str)]) {
     let mut source = SOURCES.join("\n");
     source.push_str("\nnamespace GraphStoreSpec\n");
-    let named: Vec<&str> = declarations
-        .iter()
-        .map(|(_, name)| *name)
-        .filter(|name| !name.is_empty())
-        .collect();
+    let named: Vec<&str> = declarations.iter().map(|(_, name)| *name).collect();
     for name in &named {
+        assert!(!name.is_empty(), "unnamed declaration skipped axiom check");
         source.push_str(&format!("#print axioms {name}\n"));
     }
     source.push_str("end GraphStoreSpec\n");
