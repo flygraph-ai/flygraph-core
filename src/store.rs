@@ -57,7 +57,8 @@ const SELECT_EDGES: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, 
      FROM active_edges ORDER BY event_id DESC";
 
 const SELECT_CLAIMS: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
-     FROM unretired_leases WHERE expires_at > ?1 ORDER BY event_id DESC";
+     FROM unretired_leases WHERE expires_at > MAX((SELECT recorded_at FROM event_clock), ?1) \
+     ORDER BY event_id DESC";
 
 const SELECT_CLOCK: &str = "SELECT recorded_at FROM event_clock";
 
@@ -68,7 +69,8 @@ const SELECT_EDGE: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, k
      FROM active_edges WHERE edge_id = ?1";
 
 const SELECT_LEASE: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
-     FROM unretired_leases WHERE node_id = ?1 AND expires_at > ?2 \
+     FROM unretired_leases \
+     WHERE node_id = ?1 AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?2) \
      ORDER BY event_id DESC LIMIT 1";
 
 const SELECT_EDGES_FROM: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, kind \
@@ -107,7 +109,8 @@ const AND_CARRIES: &str = " AND SUM(kind = ?) > 0";
 const AND_LACKS: &str = " AND SUM(kind = ?) = 0";
 
 const AND_UNCLAIMED: &str = " AND NOT EXISTS (SELECT 1 FROM unretired_leases \
-     WHERE node_id = nodes.node_id AND expires_at > ?)";
+     WHERE node_id = nodes.node_id \
+     AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?))";
 
 const NEWEST_FIRST: &str = " ORDER BY newest DESC LIMIT ?) \
      SELECT n.event_id, n.node_id, n.kind, n.value \
@@ -347,8 +350,8 @@ impl GraphStore {
         select(&self.conn, SELECT_EDGES, &[], edge_row)
     }
 
-    pub fn active_claims(&self, as_of: i64) -> Result<Vec<ClaimRow>, StoreError> {
-        select(&self.conn, SELECT_CLAIMS, &[&as_of], claim_row)
+    pub fn active_claims(&self, now: i64) -> Result<Vec<ClaimRow>, StoreError> {
+        select(&self.conn, SELECT_CLAIMS, &[&now], claim_row)
     }
 
     pub fn last_recorded_at(&self) -> Result<i64, StoreError> {
@@ -366,8 +369,8 @@ impl GraphStore {
         select(&self.conn, SELECT_EDGE, &[&edge_id], edge_row).map(|mut rows| rows.pop())
     }
 
-    pub fn active_lease(&self, node_id: &str, as_of: i64) -> Result<Option<ClaimRow>, StoreError> {
-        select(&self.conn, SELECT_LEASE, &[&node_id, &as_of], claim_row).map(|mut rows| rows.pop())
+    pub fn active_lease(&self, node_id: &str, now: i64) -> Result<Option<ClaimRow>, StoreError> {
+        select(&self.conn, SELECT_LEASE, &[&node_id, &now], claim_row).map(|mut rows| rows.pop())
     }
 
     pub fn nodes_by_kinds(
@@ -392,7 +395,7 @@ impl GraphStore {
         &self,
         all_of: &[&str],
         none_of: &[&str],
-        as_of: i64,
+        now: i64,
         limit: u32,
     ) -> Result<Vec<NodeRow>, StoreError> {
         let sql = [
@@ -404,7 +407,7 @@ impl GraphStore {
         ]
         .concat();
         let mut params = kind_params(all_of, none_of);
-        params.push(&as_of);
+        params.push(&now);
         params.push(&limit);
         select(&self.conn, &sql, &params, node_row)
     }

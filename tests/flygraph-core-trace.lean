@@ -49,10 +49,10 @@ def renderFound (render : α → String) : Option α → String
   | some r => render r
   | none   => "none"
 
-def renderQueryAt (s : GraphState) (q : Query) (asOf : Timestamp) : List String :=
-  s!"lease-on {asOf} {renderFound renderClaim (s.leaseOn q.node asOf)}"
-    :: (s.unclaimedNodes q.allOf q.noneOf asOf q.limit).map
-         (fun r => s!"unclaimed-nodes {asOf} {renderNode r}")
+def renderQueryAt (s : GraphState) (q : Query) (now : Timestamp) : List String :=
+  s!"lease-on {now} {renderFound renderClaim (s.leaseOn q.node now)}"
+    :: (s.unclaimedNodes q.allOf q.noneOf now q.limit).map
+         (fun r => s!"unclaimed-nodes {now} {renderNode r}")
 
 def renderQuery (s : GraphState) (probe : Int) (q : Query) : List String :=
   let clock := s.lastRecordedAt

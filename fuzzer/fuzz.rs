@@ -257,6 +257,197 @@ fn diff_full(a: &Full, b: &Full) -> String {
     out
 }
 
+type ClaimTuple = (i64, String, String, String, String, i64);
+type NodeTuple = (i64, String, String, Option<String>);
+
+const READ_CLAIMS: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
+     FROM unretired_leases WHERE expires_at > MAX((SELECT recorded_at FROM event_clock), ?1) \
+     ORDER BY event_id DESC";
+
+const READ_LEASE: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
+     FROM unretired_leases \
+     WHERE node_id = ?1 AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?2) \
+     ORDER BY event_id DESC LIMIT 1";
+
+const WITH_MATCHED_NODES: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
+     FROM nodes GROUP BY node_id HAVING SUM(kind = 'flygraph:retired') = 0";
+
+const AND_CARRIES: &str = " AND SUM(kind = ?) > 0";
+
+const AND_LACKS: &str = " AND SUM(kind = ?) = 0";
+
+const AND_UNCLAIMED: &str = " AND NOT EXISTS (SELECT 1 FROM unretired_leases \
+     WHERE node_id = nodes.node_id \
+     AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?))";
+
+const OLDEST_FIRST: &str = " ORDER BY first ASC LIMIT ?) \
+     SELECT n.event_id, n.node_id, n.kind, n.value \
+     FROM matched m JOIN active_nodes n ON n.node_id = m.node_id \
+     ORDER BY m.first ASC, n.event_id DESC";
+
+const READS: [&str; 7] = [
+    READ_CLAIMS,
+    READ_LEASE,
+    WITH_MATCHED_NODES,
+    AND_CARRIES,
+    AND_LACKS,
+    AND_UNCLAIMED,
+    OLDEST_FIRST,
+];
+
+fn check_reads_match_store() {
+    let store: String = include_str!("../src/store.rs")
+        .split("\\\n")
+        .map(str::trim_start)
+        .collect();
+    for sql in READS {
+        assert!(
+            store.contains(&format!("\"{sql}\"")),
+            "src/store.rs has no statement {sql:?}"
+        );
+    }
+}
+
+fn rows<T>(
+    c: &Connection,
+    sql: &str,
+    p: &[&dyn rusqlite::ToSql],
+    f: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Vec<T> {
+    let mut st = c.prepare_cached(sql).expect("prepare");
+    let rows = st.query_map(p, f).expect("query");
+    rows.map(|r| r.expect("row")).collect()
+}
+
+fn claim_tuple(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimTuple> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
+}
+
+fn node_tuple(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeTuple> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+fn oracle_claim(c: oracle::ClaimRow) -> ClaimTuple {
+    (
+        c.event_id,
+        c.claim_id,
+        c.node_id,
+        c.holder,
+        c.kind,
+        c.expires_at,
+    )
+}
+
+fn read_times(s: &GraphState) -> Vec<i64> {
+    let clock = s.last_recorded_at();
+    let mut ts = vec![
+        i64::MIN,
+        0,
+        clock.saturating_sub(1),
+        clock,
+        clock.saturating_add(1),
+        i64::MAX,
+    ];
+    for c in s
+        .claims
+        .iter()
+        .filter(|c| !s.claim_retired(&c.claim_id))
+        .take(3)
+    {
+        ts.push(c.expires_at.saturating_sub(1));
+        ts.push(c.expires_at);
+    }
+    ts.sort();
+    ts.dedup();
+    ts
+}
+
+fn read_filters(s: &GraphState) -> Vec<(Vec<String>, Vec<String>, u32)> {
+    let oldest: Vec<String> = s.nodes.last().map(|n| n.kind.clone()).into_iter().collect();
+    let newest: Vec<String> = s
+        .nodes
+        .first()
+        .map(|n| n.kind.clone())
+        .into_iter()
+        .collect();
+    vec![
+        (vec![], vec![], u32::MAX),
+        (oldest.clone(), vec![], 2),
+        (oldest, newest, 1),
+    ]
+}
+
+fn db_unclaimed(
+    c: &Connection,
+    all_of: &[String],
+    none_of: &[String],
+    now: i64,
+    limit: u32,
+) -> Vec<NodeTuple> {
+    let sql = [
+        WITH_MATCHED_NODES,
+        &AND_CARRIES.repeat(all_of.len()),
+        &AND_LACKS.repeat(none_of.len()),
+        AND_UNCLAIMED,
+        OLDEST_FIRST,
+    ]
+    .concat();
+    let mut p: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    for k in all_of.iter().chain(none_of) {
+        p.push(k);
+    }
+    p.push(&now);
+    p.push(&limit);
+    rows(c, &sql, &p, node_tuple)
+}
+
+fn diff_reads(c: &Connection, s: &GraphState) -> String {
+    let mut out = String::new();
+    let clock = s.last_recorded_at();
+    let mut ids: Vec<String> = s.nodes.iter().map(|n| n.node_id.clone()).collect();
+    ids.push("absent".into());
+    let ids = oracle::distinct_ids(&ids);
+    let filters = read_filters(s);
+    for (i, now) in read_times(s).into_iter().enumerate() {
+        let got = rows(c, READ_CLAIMS, &[&now], claim_tuple);
+        let want: Vec<ClaimTuple> = s.active_claims(now).into_iter().map(oracle_claim).collect();
+        if got != want {
+            out.push_str(&format!(
+                "  active_claims now={now} clock={clock}:\n    sqlite: {got:?}\n    oracle: {want:?}\n"
+            ));
+        }
+        for id in &ids {
+            let got = rows(c, READ_LEASE, &[id, &now], claim_tuple).pop();
+            let want = s.lease_on(id, now).map(oracle_claim);
+            if got != want {
+                out.push_str(&format!(
+                    "  active_lease {id:?} now={now} clock={clock}:\n    sqlite: {got:?}\n    oracle: {want:?}\n"
+                ));
+            }
+        }
+        let (all_of, none_of, limit) = &filters[i % filters.len()];
+        let got = db_unclaimed(c, all_of, none_of, now, *limit);
+        let want: Vec<NodeTuple> = s
+            .unclaimed_nodes(all_of, none_of, now, *limit as usize)
+            .into_iter()
+            .map(|n| (n.event_id, n.node_id, n.kind, n.value))
+            .collect();
+        if got != want {
+            out.push_str(&format!(
+                "  unclaimed_nodes {all_of:?} {none_of:?} limit={limit} now={now} clock={clock}:\n    sqlite: {got:?}\n    oracle: {want:?}\n"
+            ));
+        }
+    }
+    out
+}
+
 fn payload(c: &Connection, eid: i64, op: &WriteOp) -> rusqlite::Result<()> {
     match op {
         WriteOp::AddKind { kind } => {
@@ -448,8 +639,10 @@ fn step_both(
     let sql_r = apply_sql(c, now, op);
     let ora_r = oracle::step(s, now, op.clone());
     let mut problem = String::new();
+    let mut applied = false;
     match (&sql_r, ora_r) {
         (Ok(eid), Ok((oeid, next))) => {
+            applied = true;
             st.ok += 1;
             *st.ok_by_op.entry(op_name(op)).or_default() += 1;
             if *eid != oeid {
@@ -488,6 +681,9 @@ fn step_both(
     }
     let d = diff_full(&db_full(c), &oracle_full(s));
     problem.push_str(&d);
+    if applied {
+        problem.push_str(&diff_reads(c, s));
+    }
     if problem.is_empty() {
         None
     } else {
@@ -1411,6 +1607,7 @@ fn main() {
         SCHEMA.lines().count()
     );
     assert_eq!(ver, "3.55.0", "expected bundled SQLite 3.55.0");
+    check_reads_match_store();
     let _ = uuid::Uuid::new_v4();
     std::fs::create_dir_all(db_dir()).expect("mkdir");
     let threads = std::env::var("THREADS")

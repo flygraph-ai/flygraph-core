@@ -330,18 +330,20 @@ impl GraphState {
             .any(|c| c.claim_id == cid && c.kind == K_RETIRED)
     }
 
-    pub fn active_claims(&self, as_of: Timestamp) -> Vec<ClaimRow> {
+    pub fn active_claims(&self, now: Timestamp) -> Vec<ClaimRow> {
         self.claims
             .iter()
             .filter(|c| {
-                c.kind == K_LEASE && !self.claim_retired(&c.claim_id) && as_of < c.expires_at
+                c.kind == K_LEASE
+                    && !self.claim_retired(&c.claim_id)
+                    && max_ts(self.last_recorded_at(), now) < c.expires_at
             })
             .cloned()
             .collect()
     }
 
-    pub fn node_has_active_claim(&self, nid: &str, t: Timestamp) -> bool {
-        self.active_claims(t).iter().any(|c| c.node_id == nid)
+    pub fn node_has_active_claim(&self, nid: &str, now: Timestamp) -> bool {
+        self.active_claims(now).iter().any(|c| c.node_id == nid)
     }
 
     pub fn carries(&self, nid: &str, k: &str) -> bool {
@@ -365,8 +367,10 @@ impl GraphState {
         self.active_edges().into_iter().find(|e| e.edge_id == eid)
     }
 
-    pub fn lease_on(&self, nid: &str, t: Timestamp) -> Option<ClaimRow> {
-        self.active_claims(t).into_iter().find(|c| c.node_id == nid)
+    pub fn lease_on(&self, nid: &str, now: Timestamp) -> Option<ClaimRow> {
+        self.active_claims(now)
+            .into_iter()
+            .find(|c| c.node_id == nid)
     }
 
     pub fn nodes_by_kinds(&self, all_of: &[Kind], none_of: &[Kind], limit: usize) -> Vec<NodeRow> {
@@ -387,7 +391,7 @@ impl GraphState {
         &self,
         all_of: &[Kind],
         none_of: &[Kind],
-        t: Timestamp,
+        now: Timestamp,
         limit: usize,
     ) -> Vec<NodeRow> {
         let recorded: Vec<NodeId> = self.nodes.iter().rev().map(|r| r.node_id.clone()).collect();
@@ -396,7 +400,7 @@ impl GraphState {
             .filter(|nid| {
                 self.node_active(nid)
                     && self.matches_kinds(all_of, none_of, nid)
-                    && !self.node_has_active_claim(nid, t)
+                    && !self.node_has_active_claim(nid, now)
             })
             .take(limit)
             .flat_map(|nid| self.node_by_id(&nid))
@@ -839,6 +843,19 @@ mod tests {
         }
     }
 
+    fn retire_claim(cid: &str) -> WriteOp {
+        WriteOp::RetireClaim {
+            claim_id: cid.into(),
+        }
+    }
+
+    fn leases(claims: &[ClaimRow]) -> Vec<(&str, &str)> {
+        claims
+            .iter()
+            .map(|c| (c.node_id.as_str(), c.holder.as_str()))
+            .collect()
+    }
+
     fn kinds(list: &[&str]) -> Vec<Kind> {
         list.iter().map(|k| k.to_string()).collect()
     }
@@ -1220,8 +1237,8 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].claim_id, "c2");
         assert_eq!(s.last_recorded_at(), T0 + 50);
-        assert_eq!(s.active_claims(s.last_recorded_at()).len(), 1);
-        assert_eq!(s.active_claims(T0 + 49).len(), 2);
+        assert_eq!(s.active_claims(s.last_recorded_at()), live);
+        assert_eq!(s.active_claims(T0 + 49), live);
     }
 
     #[test]
@@ -1477,6 +1494,165 @@ mod tests {
             cells(&s.unclaimed_nodes(&[], &[], T0 + 10, 1)),
             vec![("a", "node")]
         );
+    }
+
+    #[test]
+    fn read_below_the_clock_lists_only_the_lease_live_at_the_clock() {
+        let mut s = with_kinds(&[K_NODE]);
+        ok(&mut s, T0, node("n", K_NODE, None));
+        ok(&mut s, T0, acquire("n", "alice", T0 + 10, "c1"));
+        ok(&mut s, T0 + 12, acquire("n", "bob", T0 + 20, "c2"));
+        assert_eq!(s.last_recorded_at(), T0 + 12);
+        assert!(!s.claim_retired("c1"));
+        assert_eq!(leases(&s.active_claims(T0 + 5)), vec![("n", "bob")]);
+        assert_eq!(s.active_claims(T0 + 5), s.active_claims(T0 + 12));
+        assert_eq!(
+            s.lease_on("n", T0 + 5).map(|c| c.claim_id),
+            Some("c2".into())
+        );
+        assert_eq!(s.lease_on("n", T0 + 5), s.lease_on("n", T0 + 12));
+        assert!(s.node_has_active_claim("n", T0 + 5));
+        assert!(s.unclaimed_nodes(&[], &[], T0 + 5, 9).is_empty());
+    }
+
+    #[test]
+    fn node_whose_lease_ran_out_reads_as_free_below_the_clock_and_can_be_acquired() {
+        let mut s = with_kinds(&[K_NODE]);
+        ok(&mut s, T0, node("n", K_NODE, None));
+        ok(&mut s, T0, acquire("n", "alice", T0 + 10, "c1"));
+        ok(&mut s, T0 + 12, node("m", K_NODE, None));
+        assert!(s.active_claims(T0 + 5).is_empty());
+        assert!(!s.node_has_active_claim("n", T0 + 5));
+        assert_eq!(s.lease_on("n", T0 + 5), None);
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0 + 5, 9)),
+            vec![("n", "node"), ("m", "node")]
+        );
+        let eid = ok(&mut s, T0 + 5, acquire("n", "bob", T0 + 20, "c2"));
+        assert_eq!(s.recorded_at(eid), T0 + 12);
+        assert_eq!(
+            s.lease_on("n", T0 + 5).map(|c| c.holder),
+            Some("bob".into())
+        );
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0 + 5, 9)),
+            vec![("m", "node")]
+        );
+        match err(&s, T0 + 5, acquire("n", "carol", T0 + 30, "c3")) {
+            StoreError::ClaimConflict(m) => assert!(m.starts_with("CONFLICT:")),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn every_read_below_the_clock_is_the_read_at_the_clock() {
+        let ids = ["live", "expired", "retired", "moved", "lapsed", "free"];
+        let mut s = with_kinds(&[K_NODE]);
+        for nid in ids {
+            ok(&mut s, T0, node(nid, K_NODE, None));
+        }
+        ok(&mut s, T0 + 1, acquire("live", "alice", T0 + 30, "c1"));
+        ok(&mut s, T0 + 1, acquire("expired", "alice", T0 + 10, "c2"));
+        ok(&mut s, T0 + 1, acquire("retired", "bob", T0 + 30, "c3"));
+        ok(&mut s, T0 + 1, acquire("moved", "carol", T0 + 30, "c4"));
+        ok(&mut s, T0 + 1, acquire("lapsed", "carol", T0 + 6, "c6"));
+        ok(&mut s, T0 + 3, retire_claim("c3"));
+        ok(&mut s, T0 + 4, transfer("c4", "bob", T0 + 40, "c5"));
+        ok(&mut s, T0 + 5, transfer("c6", "alice", T0 + 9, "c7"));
+        ok(&mut s, T0 + 12, node("free", K_NODE, Some("x")));
+        let clock = s.last_recorded_at();
+        assert_eq!(clock, T0 + 12);
+        assert_eq!(
+            leases(&s.active_claims(clock)),
+            vec![("moved", "bob"), ("live", "alice")]
+        );
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], clock, 9)),
+            vec![
+                ("expired", "node"),
+                ("retired", "node"),
+                ("lapsed", "node"),
+                ("free", "node")
+            ]
+        );
+        for now in T0 - 3..clock {
+            assert_eq!(s.active_claims(now), s.active_claims(clock), "{now}");
+            for nid in ids {
+                assert_eq!(s.lease_on(nid, now), s.lease_on(nid, clock), "{nid} {now}");
+                assert_eq!(
+                    s.node_has_active_claim(nid, now),
+                    s.node_has_active_claim(nid, clock),
+                    "{nid} {now}"
+                );
+            }
+            for limit in [1, 3, 9] {
+                assert_eq!(
+                    s.unclaimed_nodes(&[], &[], now, limit),
+                    s.unclaimed_nodes(&[], &[], clock, limit),
+                    "{now} {limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_that_only_moves_the_clock_changes_a_read_below_it() {
+        let mut s = with_kinds(&[K_NODE]);
+        ok(&mut s, T0, node("n", K_NODE, None));
+        ok(&mut s, T0, acquire("n", "alice", T0 + 10, "c1"));
+        let claims = s.claims.clone();
+        assert_eq!(leases(&s.active_claims(T0 + 7)), vec![("n", "alice")]);
+        assert_eq!(
+            s.lease_on("n", T0 + 7).map(|c| c.claim_id),
+            Some("c1".into())
+        );
+        assert!(s.unclaimed_nodes(&[], &[], T0 + 7, 9).is_empty());
+        ok(&mut s, T0 + 9, node("m", K_NODE, None));
+        assert_eq!(leases(&s.active_claims(T0 + 7)), vec![("n", "alice")]);
+        assert_eq!(leases(&s.active_claims(T0 + 9)), vec![("n", "alice")]);
+        ok(&mut s, T0 + 12, node("m", K_NODE, Some("x")));
+        assert_eq!(s.claims, claims);
+        assert!(s.active_claims(T0 + 7).is_empty());
+        assert_eq!(s.lease_on("n", T0 + 7), None);
+        assert_eq!(
+            cells(&s.unclaimed_nodes(&[], &[], T0 + 7, 9)),
+            vec![("n", "node"), ("m", "node")]
+        );
+    }
+
+    #[test]
+    fn reads_at_or_after_the_clock_use_the_time_given() {
+        let mut s = with_kinds(&[K_NODE]);
+        ok(&mut s, T0, node("n", K_NODE, None));
+        ok(&mut s, T0, node("m", K_NODE, None));
+        ok(&mut s, T0, acquire("n", "alice", T0 + 20, "c1"));
+        ok(&mut s, T0, acquire("m", "bob", T0 + 12, "c2"));
+        ok(&mut s, T0 + 12, node("n", K_NODE, Some("x")));
+        assert_eq!(s.last_recorded_at(), T0 + 12);
+        for now in [T0 + 12, T0 + 19] {
+            assert_eq!(leases(&s.active_claims(now)), vec![("n", "alice")], "{now}");
+            assert_eq!(
+                s.lease_on("n", now).map(|c| c.claim_id),
+                Some("c1".into()),
+                "{now}"
+            );
+            assert_eq!(
+                cells(&s.unclaimed_nodes(&[], &[], now, 9)),
+                vec![("m", "node")],
+                "{now}"
+            );
+        }
+        for now in [T0 + 20, T0 + 21] {
+            assert!(s.active_claims(now).is_empty(), "{now}");
+            assert_eq!(s.lease_on("n", now), None, "{now}");
+            assert_eq!(
+                cells(&s.unclaimed_nodes(&[], &[], now, 9)),
+                vec![("n", "node"), ("m", "node")],
+                "{now}"
+            );
+        }
+        assert_eq!(s.lease_on("m", T0 + 12), None);
+        assert_eq!(s.lease_on("m", T0 + 11), None);
     }
 
     #[test]

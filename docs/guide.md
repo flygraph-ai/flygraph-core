@@ -54,7 +54,7 @@ std::fs::remove_dir_all(&dir).expect("clean up");
 
 ## Time
 
-Every write takes the current time and returns the id of the event it appended. The store keeps the latest time it has been given and never moves back. The unit is the caller's: use one unit for `now`, `expires_at` and `as_of`.
+Every write takes the current time and returns the id of the event it appended. The store keeps the latest time it has been given and never moves back. The unit is the caller's: use one unit for `now` and `expires_at`.
 
 ```rust
 use flygraph_core::{EventId, GraphStore};
@@ -227,7 +227,7 @@ assert!(store.active_edges()?.is_empty());
 
 ## Claims
 
-A claim is a lease on a node that the caller names with a fresh `Uuid`. A node holds one active lease at a time, and a lease is active at a time earlier than its `expires_at`.
+A claim is a lease on a node that the caller names with a fresh `Uuid`. A node holds one active lease at a time, and a lease is active until it is retired or the time reaches its `expires_at`.
 
 ```rust
 use flygraph_core::{ClaimRow, GraphStore, StoreError, Uuid};
@@ -379,7 +379,7 @@ assert_eq!(cells(&finished), [("a", "done"), ("a", "task")]);
 
 ## Unclaimed nodes
 
-`unclaimed_nodes` applies the same filter and leaves out every node that has a live lease at `as_of`. It returns the oldest node first, by the first time each node was recorded, so that recording a node again does not move it, and it keeps the rows of a node together. The limit counts nodes, and a retired node takes no place in it. A node it returns can be claimed at `as_of` or later, until another write claims or retires it.
+`unclaimed_nodes` applies the same filter and leaves out every node that has a live lease at `now`. It returns the oldest node first, by the first time each node was recorded, so that recording a node again does not move it, and it keeps the rows of a node together. The limit counts nodes, and a retired node takes no place in it. A node it returns can be claimed at `now` or later, until another write claims or retires it.
 
 ```rust
 use flygraph_core::{GraphStore, NodeRow, Uuid};
@@ -597,9 +597,9 @@ assert_eq!(
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
-## Reads at an earlier time
+## A `now` before the last event
 
-`active_lease`, `unclaimed_nodes` and `active_claims` test the rows the store holds now against `as_of`. They do not show the store as it was at that time. At an `as_of` earlier than the time of the last event, a lease that was acquired later is reported when it expires after `as_of`. `claim_history` is the read that shows what was held and when.
+`active_lease`, `unclaimed_nodes` and `active_claims` take `now` as a write does: a `now` earlier than the time of the last event is read as that time, and a later `now` is used as given. `claim_history` is the read that shows what was held and when.
 
 ```rust
 use flygraph_core::{GraphStore, Uuid};
@@ -609,22 +609,55 @@ store.add_kind(10, "node")?;
 store.record_node(10, "job", "node", None)?;
 store.acquire_claim(10, "job", "alice", 12, Uuid::new_v4())?;
 let later = Uuid::new_v4();
-store.acquire_claim(20, "job", "bob", 30, later)?;
-assert_eq!(store.last_recorded_at()?, 20);
+store.acquire_claim(15, "job", "bob", 20, later)?;
+assert_eq!(store.last_recorded_at()?, 15);
 
-let at_15 = store.active_lease("job", 15)?.expect("the lease acquired at 20");
-assert_eq!((at_15.claim_id, at_15.holder.as_str()), (later, "bob"));
-assert!(store.unclaimed_nodes(&[], &[], 15, u32::MAX)?.is_empty());
+let at_11 = store.active_claims(11)?;
+assert_eq!(at_11.len(), 1);
+assert_eq!((at_11[0].claim_id, at_11[0].holder.as_str()), (later, "bob"));
+assert_eq!(at_11, store.active_claims(15)?);
+assert_eq!(store.active_lease("job", 11)?, store.active_lease("job", 15)?);
+assert!(store.unclaimed_nodes(&[], &[], 11, u32::MAX)?.is_empty());
 
-assert_eq!(store.active_claims(11)?.len(), 2);
-let at_11 = store.active_lease("job", 11)?.expect("the newest of the two");
-assert_eq!(at_11.claim_id, later);
+assert_eq!(store.active_claims(19)?, at_11);
+assert!(store.active_claims(20)?.is_empty());
+assert_eq!(store.active_lease("job", 19)?.map(|lease| lease.claim_id), Some(later));
+assert_eq!(store.active_lease("job", 20)?, None);
+assert!(store.unclaimed_nodes(&[], &[], 19, u32::MAX)?.is_empty());
+assert_eq!(store.unclaimed_nodes(&[], &[], 20, u32::MAX)?.len(), 1);
 
 let first = store.claim_history("job")?.pop().expect("the first lease");
 assert_eq!(
     (first.recorded_at, first.row.holder.as_str(), first.row.expires_at),
     (10, "alice", 12)
 );
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+A read at `now` answers what a write at `now` will find. A lease that had run out by the time of the last event is not reported at an earlier `now`: its node reads as free, and a claim on it at that `now` succeeds and is recorded at the time of the last event.
+
+```rust
+use flygraph_core::{GraphStore, Uuid};
+
+let mut store = GraphStore::open_in_memory()?;
+store.add_kind(10, "node")?;
+store.record_node(10, "job", "node", None)?;
+store.acquire_claim(10, "job", "alice", 15, Uuid::new_v4())?;
+store.add_kind(20, "task")?;
+assert_eq!(store.last_recorded_at()?, 20);
+
+assert_eq!(store.active_lease("job", 12)?, None);
+assert!(store.active_claims(12)?.is_empty());
+let free = store.unclaimed_nodes(&[], &[], 12, u32::MAX)?;
+assert_eq!(free.len(), 1);
+assert_eq!(free[0].node_id, "job");
+
+let next = Uuid::new_v4();
+let acquired = store.acquire_claim(12, "job", "bob", 40, next)?;
+let newest = &store.claim_history("job")?[0];
+assert_eq!((newest.event_id, newest.recorded_at), (acquired, 20));
+assert_eq!(store.active_lease("job", 12)?.map(|lease| lease.claim_id), Some(next));
+assert!(store.unclaimed_nodes(&[], &[], 12, u32::MAX)?.is_empty());
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 

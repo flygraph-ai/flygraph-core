@@ -169,6 +169,7 @@ struct Applied {
     op: WriteOp,
     probe: i64,
     query: Query,
+    held: Option<oracle::ClaimRow>,
     expected: Result<i64, oracle::StoreError>,
 }
 
@@ -188,6 +189,17 @@ fn resolve(step: &Step, now: i64) -> WriteOp {
         *t += now;
     }
     op
+}
+
+fn held_in_graph(graph: &GraphState, now: i64, op: &WriteOp) -> Option<oracle::ClaimRow> {
+    match op {
+        WriteOp::AcquireClaim { node_id, .. } => graph.lease_on(node_id, now),
+        WriteOp::TransferClaim { old_claim_id, .. } => {
+            let mut claims = graph.active_claims(now).into_iter();
+            claims.find(|c| &c.claim_id == old_claim_id)
+        }
+        _ => None,
+    }
 }
 
 fn text(pool: &'static [&'static str]) -> impl Strategy<Value = String> {
@@ -413,6 +425,7 @@ impl ReferenceStateMachine for Model {
             let graph = std::mem::take(&mut model.graph);
             model.graph = GraphState::open_or_init(Some(graph), now);
         }
+        let held = held_in_graph(&model.graph, now, &op);
         let expected = model.graph.apply(now, op.clone());
         model.last = Some(Applied {
             reopen: step.reopen,
@@ -420,6 +433,7 @@ impl ReferenceStateMachine for Model {
             op,
             probe: step.probe,
             query: step.query.clone(),
+            held,
             expected,
         });
         model
@@ -579,22 +593,22 @@ fn check_reads(store: &GraphStore, graph: &GraphState) -> (Vec<NodeRow>, Vec<Edg
     (nodes, edges)
 }
 
-fn check_claims_as_of(store: &GraphStore, graph: &GraphState, as_of: i64) {
-    let claims = store.active_claims(as_of).expect("active_claims");
+fn check_claims_at(store: &GraphStore, graph: &GraphState, now: i64) {
+    let claims = store.active_claims(now).expect("active_claims");
     let claim_rows: Vec<_> = claims.iter().map(as_oracle_claim).collect();
-    assert_eq!(claim_rows, graph.active_claims(as_of), "as_of {as_of}");
+    assert_eq!(claim_rows, graph.active_claims(now), "now {now}");
+    let live = now.max(graph.last_recorded_at());
     assert!(
         claims
             .iter()
-            .all(|c| c.kind == LEASE && c.expires_at > as_of)
+            .all(|c| c.kind == LEASE && c.expires_at > live),
+        "lease not live at {live}, now {now}"
     );
     assert!(distinct(claims.iter().map(|c| c.claim_id).collect()));
-    if as_of >= graph.last_recorded_at() {
-        assert!(
-            distinct(claims.iter().map(|c| &c.node_id).collect()),
-            "two leases on a node as_of {as_of}"
-        );
-    }
+    assert!(
+        distinct(claims.iter().map(|c| &c.node_id).collect()),
+        "two leases on a node now {now}"
+    );
 }
 
 fn check_graph(nodes: &[NodeRow], edges: &[EdgeRow]) {
@@ -661,22 +675,22 @@ fn check_by_kinds(store: &GraphStore, graph: &GraphState, query: &Query) {
     assert_eq!(rows, expected, "nodes_by_kinds {query:?}");
 }
 
-fn check_query_as_of(store: &GraphStore, graph: &GraphState, query: &Query, as_of: i64) {
+fn check_query_at(store: &GraphStore, graph: &GraphState, query: &Query, now: i64) {
     let node = query.node.as_str();
-    let lease = store.active_lease(node, as_of).expect("active_lease");
+    let lease = store.active_lease(node, now).expect("active_lease");
     let lease = lease.as_ref().map(as_oracle_claim);
-    let expected = graph.lease_on(node, as_of);
-    assert_eq!(lease, expected, "active_lease as_of {as_of} {query:?}");
+    let expected = graph.lease_on(node, now);
+    assert_eq!(lease, expected, "active_lease now {now} {query:?}");
     let (all_of, none_of) = (kinds(&query.all_of), kinds(&query.none_of));
-    let rows = store.unclaimed_nodes(&all_of, &none_of, as_of, query.limit);
+    let rows = store.unclaimed_nodes(&all_of, &none_of, now, query.limit);
     let rows: Vec<_> = rows
         .expect("unclaimed_nodes")
         .iter()
         .map(as_oracle_node)
         .collect();
     let limit = query.limit as usize;
-    let expected = graph.unclaimed_nodes(&query.all_of, &query.none_of, as_of, limit);
-    assert_eq!(rows, expected, "unclaimed_nodes as_of {as_of} {query:?}");
+    let expected = graph.unclaimed_nodes(&query.all_of, &query.none_of, now, limit);
+    assert_eq!(rows, expected, "unclaimed_nodes now {now} {query:?}");
 }
 
 fn check_query(store: &GraphStore, graph: &GraphState, query: &Query, probe: i64) {
@@ -684,13 +698,44 @@ fn check_query(store: &GraphStore, graph: &GraphState, query: &Query, probe: i64
     check_history(store, graph, query);
     check_by_kinds(store, graph, query);
     let clock = graph.last_recorded_at();
-    check_query_as_of(store, graph, query, clock);
-    check_query_as_of(store, graph, query, clock + probe);
+    for now in [clock, clock + probe, i64::MIN, i64::MAX] {
+        check_query_at(store, graph, query, now);
+    }
+}
+
+fn held_in_store(store: &GraphStore, applied: &Applied) -> Option<oracle::ClaimRow> {
+    let now = applied.now;
+    match &applied.op {
+        WriteOp::AcquireClaim { node_id, .. } => {
+            let lease = store.active_lease(node_id, now).expect("active_lease");
+            lease.as_ref().map(as_oracle_claim)
+        }
+        WriteOp::TransferClaim { old_claim_id, .. } => {
+            let claims = store.active_claims(now).expect("active_claims");
+            let mut claims = claims.iter().map(as_oracle_claim);
+            claims.find(|c| &c.claim_id == old_claim_id)
+        }
+        _ => None,
+    }
+}
+
+fn check_held(applied: &Applied) {
+    let conflict = matches!(applied.expected, Err(oracle::StoreError::ClaimConflict(_)));
+    let absent = match applied.op {
+        WriteOp::AcquireClaim { .. } => applied.expected.is_ok(),
+        WriteOp::TransferClaim { .. } => conflict,
+        _ => return,
+    };
+    if applied.expected.is_ok() || conflict {
+        assert_eq!(applied.held.is_none(), absent, "read before: {applied:?}");
+    }
 }
 
 fn apply_step(store: &mut GraphStore, model: &Model) {
     let applied = model.last.as_ref().expect("the model applied this step");
     let before = clock_and_version(store);
+    assert_eq!(held_in_store(store, applied), applied.held, "{applied:?}");
+    check_held(applied);
     let got = run(store, applied)
         .map(|event_id| event_id.0)
         .map_err(as_oracle_error);
@@ -704,8 +749,9 @@ fn check_store(store: &GraphStore, model: &Model) {
     check_graph(&nodes, &edges);
     let clock = graph.last_recorded_at();
     let probe = model.last.as_ref().map_or(0, |applied| applied.probe);
-    check_claims_as_of(store, graph, clock);
-    check_claims_as_of(store, graph, clock + probe);
+    for now in [clock, clock + probe, i64::MIN, i64::MAX] {
+        check_claims_at(store, graph, now);
+    }
     let first = Query::first();
     let query = model.last.as_ref().map_or(&first, |applied| &applied.query);
     check_query(store, graph, query, probe);
@@ -1015,16 +1061,16 @@ fn tagged<T>(tag: &str, rows: Vec<T>, render: impl Fn(&T) -> String) -> Vec<Stri
         .collect()
 }
 
-fn render_query_at(graph: &GraphState, query: &Query, as_of: i64, out: &mut Vec<String>) {
+fn render_query_at(graph: &GraphState, query: &Query, now: i64, out: &mut Vec<String>) {
     let limit = query.limit as usize;
-    let lease = graph.lease_on(&query.node, as_of);
+    let lease = graph.lease_on(&query.node, now);
     out.push(format!(
-        "lease-on {as_of} {}",
+        "lease-on {now} {}",
         render_found(lease, render_claim)
     ));
-    let unclaimed = graph.unclaimed_nodes(&query.all_of, &query.none_of, as_of, limit);
+    let unclaimed = graph.unclaimed_nodes(&query.all_of, &query.none_of, now, limit);
     out.extend(tagged(
-        &format!("unclaimed-nodes {as_of}"),
+        &format!("unclaimed-nodes {now}"),
         unclaimed,
         render_node,
     ));
@@ -1080,12 +1126,12 @@ fn render_reads(graph: &GraphState, probe: i64, query: &Query, out: &mut Vec<Str
             .iter()
             .map(|row| format!("active {}", render_edge(row))),
     );
-    for as_of in [clock, clock + probe] {
+    for now in [clock, clock + probe] {
         out.extend(
             graph
-                .active_claims(as_of)
+                .active_claims(now)
                 .iter()
-                .map(|row| format!("active {as_of} {}", render_claim(row))),
+                .map(|row| format!("active {now} {}", render_claim(row))),
         );
     }
     render_query(graph, probe, query, out);

@@ -168,12 +168,12 @@ def GraphState.claimExists (s : GraphState) (cid : ClaimId) : Bool :=
 def GraphState.claimRetired (s : GraphState) (cid : ClaimId) : Bool :=
   s.claims.any fun c => c.claimId == cid && c.kind == kRetired
 
-def GraphState.activeClaims (s : GraphState) (asOf : Timestamp) : List ClaimRow :=
+def GraphState.activeClaims (s : GraphState) (now : Timestamp) : List ClaimRow :=
   s.claims.filter fun c =>
-    c.kind == kLease && !s.claimRetired c.claimId && asOf < c.expiresAt
+    c.kind == kLease && !s.claimRetired c.claimId && maxTs s.lastRecordedAt now < c.expiresAt
 
-def GraphState.nodeHasActiveClaim (s : GraphState) (nid : NodeId) (t : Timestamp) : Bool :=
-  (s.activeClaims t).any fun c => c.nodeId == nid
+def GraphState.nodeHasActiveClaim (s : GraphState) (nid : NodeId) (now : Timestamp) : Bool :=
+  (s.activeClaims now).any fun c => c.nodeId == nid
 
 inductive Change where
   | vocab (r : VocabRow)
@@ -204,8 +204,8 @@ def GraphState.nodeById (s : GraphState) (nid : NodeId) : List NodeRow :=
 def GraphState.edgeById (s : GraphState) (eid : EdgeId) : Option EdgeRow :=
   s.activeEdges.find? fun e => e.edgeId == eid
 
-def GraphState.leaseOn (s : GraphState) (nid : NodeId) (t : Timestamp) : Option ClaimRow :=
-  (s.activeClaims t).find? fun c => c.nodeId == nid
+def GraphState.leaseOn (s : GraphState) (nid : NodeId) (now : Timestamp) : Option ClaimRow :=
+  (s.activeClaims now).find? fun c => c.nodeId == nid
 
 def GraphState.nodesByKinds (s : GraphState) (allOf noneOf : List Kind) (limit : Nat) :
     List NodeRow :=
@@ -213,10 +213,10 @@ def GraphState.nodesByKinds (s : GraphState) (allOf noneOf : List Kind) (limit :
   let ids := (distinctIds (matching.map (·.nodeId))).take limit
   s.activeNodes.filter fun r => ids.contains r.nodeId
 
-def GraphState.unclaimedNodes (s : GraphState) (allOf noneOf : List Kind) (t : Timestamp)
+def GraphState.unclaimedNodes (s : GraphState) (allOf noneOf : List Kind) (now : Timestamp)
     (limit : Nat) : List NodeRow :=
   let unclaimed := (distinctIds (s.nodes.reverse.map (·.nodeId))).filter fun nid =>
-    s.nodeActive nid && s.matchesKinds allOf noneOf nid && !s.nodeHasActiveClaim nid t
+    s.nodeActive nid && s.matchesKinds allOf noneOf nid && !s.nodeHasActiveClaim nid now
   (unclaimed.take limit).flatMap s.nodeById
 
 def GraphState.edgesFrom (s : GraphState) (nid : NodeId) : List EdgeRow :=
@@ -397,12 +397,11 @@ def VocabIntegrity (s : GraphState) : Prop :=
   (∀ c ∈ s.claims, s.kindExists c.kind = true)
 
 def ClaimMutualExclusion (s : GraphState) : Prop :=
-  ∀ (t : Timestamp), s.lastRecordedAt ≤ t →
-    ∀ (c1 c2 : ClaimRow),
-      c1 ∈ s.activeClaims t →
-      c2 ∈ s.activeClaims t →
-      c1.nodeId = c2.nodeId →
-      c1.claimId = c2.claimId
+  ∀ (t : Timestamp) (c1 c2 : ClaimRow),
+    c1 ∈ s.activeClaims t →
+    c2 ∈ s.activeClaims t →
+    c1.nodeId = c2.nodeId →
+    c1.claimId = c2.claimId
 
 def NoDanglingActiveEdges (s : GraphState) : Prop :=
   ∀ e ∈ s.activeEdges,
@@ -427,6 +426,45 @@ private theorem le_maxTs_left (a b : Timestamp) : a ≤ maxTs a b := by
   split
   · assumption
   · exact Int.le_refl a
+
+private theorem le_maxTs_right (a b : Timestamp) : b ≤ maxTs a b := by
+  unfold maxTs
+  split
+  · exact Int.le_refl b
+  · next h => exact Int.le_of_lt (Int.not_le.mp h)
+
+private theorem maxTs_eq_right {a b : Timestamp} (h : a ≤ b) : maxTs a b = b := by
+  unfold maxTs
+  split
+  · rfl
+  · contradiction
+
+private theorem maxTs_eq_left {a b : Timestamp} (h : b ≤ a) : maxTs a b = a := by
+  unfold maxTs
+  split
+  · next h' => exact Int.le_antisymm h h'
+  · rfl
+
+private theorem maxTs_lt_iff (a b c : Timestamp) : maxTs a b < c ↔ a < c ∧ b < c := by
+  constructor
+  · intro h
+    exact ⟨Int.lt_of_le_of_lt (le_maxTs_left a b) h, Int.lt_of_le_of_lt (le_maxTs_right a b) h⟩
+  · intro ⟨ha, hb⟩
+    unfold maxTs
+    split
+    · exact hb
+    · exact ha
+
+private theorem maxTs_assoc (a b c : Timestamp) :
+    maxTs (maxTs a b) c = maxTs a (maxTs b c) := by
+  by_cases h1 : a ≤ b <;> by_cases h2 : b ≤ c
+  · rw [maxTs_eq_right h1, maxTs_eq_right h2, maxTs_eq_right (Int.le_trans h1 h2)]
+  · rw [maxTs_eq_right h1, maxTs_eq_left (Int.le_of_lt (Int.not_le.mp h2)), maxTs_eq_right h1]
+  · rw [maxTs_eq_left (Int.le_of_lt (Int.not_le.mp h1)), maxTs_eq_right h2]
+  · rw [maxTs_eq_left (Int.le_of_lt (Int.not_le.mp h1)),
+        maxTs_eq_left (Int.le_of_lt (Int.not_le.mp h2)),
+        maxTs_eq_left (Int.le_of_lt (Int.not_le.mp h1)),
+        maxTs_eq_left (Int.le_of_lt (Int.lt_trans (Int.not_le.mp h2) (Int.not_le.mp h1)))]
 
 private theorem find?_eq_some_mem_and_pred {α : Type} {p : α → Bool} {l : List α} {a : α}
     (h : l.find? p = some a) : a ∈ l ∧ p a = true := by
@@ -486,13 +524,29 @@ private theorem kindExists_cons_vocab (s : GraphState) (ev : EventRow) (vr : Voc
   simp only [GraphState.kindExists, List.any_cons, Bool.or_eq_true] at h ⊢
   exact Or.inr h
 
+theorem activeClaims_exact (s : GraphState) (now : Timestamp) (c : ClaimRow) :
+    c ∈ s.activeClaims now ↔
+      c ∈ s.claims ∧ c.kind = kLease ∧ s.claimRetired c.claimId = false ∧
+        s.lastRecordedAt < c.expiresAt ∧ now < c.expiresAt := by
+  simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true, beq_iff_eq,
+    Bool.not_eq_true', decide_eq_true_eq, maxTs_lt_iff]
+  exact ⟨fun ⟨h1, ⟨h2, h3⟩, h4⟩ => ⟨h1, h2, h3, h4⟩, fun ⟨h1, h2, h3, h4⟩ => ⟨h1, ⟨h2, h3⟩, h4⟩⟩
+
+private theorem activeClaims_same_claims (s s' : GraphState) (now t : Timestamp)
+    (hc : s'.claims = s.claims) (hl : s'.lastRecordedAt = maxTs s.lastRecordedAt now) :
+    s'.activeClaims t = s.activeClaims (maxTs now t) := by
+  simp only [GraphState.activeClaims, GraphState.claimRetired, hc, hl, maxTs_assoc]
+
 private theorem claimMutex_same_claims (s : GraphState) (now : Timestamp)
     (v : List VocabRow) (n : List NodeRow) (e : List EdgeRow)
     (hm : ClaimMutualExclusion s) :
     ClaimMutualExclusion { s with events := nextEvent s now :: s.events, vocab := v, nodes := n, edges := e } := by
-  intro t ht c1 c2 hc1 hc2 hnode
-  simp only [GraphState.lastRecordedAt, nextEvent] at ht
-  exact hm t (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c1 c2 hc1 hc2 hnode
+  intro t c1 c2 hc1 hc2 hnode
+  have heq := activeClaims_same_claims s
+    { s with events := nextEvent s now :: s.events, vocab := v, nodes := n, edges := e }
+    now t rfl rfl
+  rw [heq] at hc1 hc2
+  exact hm (maxTs now t) c1 c2 hc1 hc2 hnode
 
 theorem open_idempotent (s : GraphState) (t : Timestamp) :
     GraphState.openOrInit (some s) t = s := rfl
@@ -505,7 +559,7 @@ theorem init_wellFormed (t0 : Timestamp) : WellFormed (GraphState.init t0) := by
       rcases hk with rfl | rfl <;> decide
     · simp [GraphState.init, GraphState.vocabVersion, seedKinds]
   · simp [VocabIntegrity, GraphState.init]
-  · intro t _ c1 c2 hc1
+  · intro t c1 c2 hc1
     simp [GraphState.activeClaims, GraphState.init] at hc1
 
 theorem step_is_append_only (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
@@ -648,8 +702,7 @@ theorem step_preserves_wellFormed
         rcases hc with rfl | hc'
         · exact hleaseEx
         · exact hwf.vocabIntegrity.2.2 c hc'
-      · intro t ht c1 c2 hc1 hc2 hnode
-        simp only [GraphState.lastRecordedAt, nextEvent] at ht
+      · intro t c1 c2 hc1 hc2 hnode
         have hretEq : ∀ x,
             ({ s with events := nextEvent s now :: s.events,
                       claims := { eventId := (nextEvent s now).eventId, claimId := cid,
@@ -665,15 +718,16 @@ theorem step_preserves_wellFormed
                                       expiresAt := exp } :: s.claims }).activeClaims t →
             c ∈ s.activeClaims t ∧ c ∈ s.activeClaims (nextEvent s now).recordedAt := by
           intro c hcm hca
-          simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true,
-                     Bool.not_eq_true', hretEq, decide_eq_true_eq] at hca ⊢
-          have hexp : t < c.expiresAt := hca.2.2
-          refine ⟨⟨hcm, ⟨hca.2.1, hexp⟩⟩,
-                  ⟨hcm, ⟨hca.2.1, Int.lt_of_le_of_lt ht hexp⟩⟩⟩
-        have hc1' := hc1
-        have hc2' := hc2
-        simp only [GraphState.activeClaims, List.mem_filter, List.mem_cons] at hc1' hc2'
-        rcases hc1'.1 with rfl | h1m <;> rcases hc2'.1 with rfl | h2m
+          have hca' := (activeClaims_exact _ t c).mp hca
+          have hret : s.claimRetired c.claimId = false := (hretEq c.claimId).symm.trans hca'.2.2.1
+          have hlast : maxTs s.lastRecordedAt now < c.expiresAt := hca'.2.2.2.1
+          have hclock : s.lastRecordedAt < c.expiresAt := ((maxTs_lt_iff _ _ _).mp hlast).1
+          exact ⟨(activeClaims_exact s t c).mpr ⟨hcm, hca'.2.1, hret, hclock, hca'.2.2.2.2⟩,
+                 (activeClaims_exact s _ c).mpr ⟨hcm, hca'.2.1, hret, hclock, hlast⟩⟩
+        have hc1' := (activeClaims_exact _ t c1).mp hc1
+        have hc2' := (activeClaims_exact _ t c2).mp hc2
+        rcases List.mem_cons.mp hc1'.1 with rfl | h1m <;>
+          rcases List.mem_cons.mp hc2'.1 with rfl | h2m
         · rfl
         · exfalso
           have ⟨_, h2ev⟩ := toOld c2 h2m hc2
@@ -687,7 +741,7 @@ theorem step_preserves_wellFormed
           exact ⟨c1, h1ev, by simp [hnode]⟩
         · have ⟨h1t, _⟩ := toOld c1 h1m hc1
           have ⟨h2t, _⟩ := toOld c2 h2m hc2
-          exact hwf.claimMutex t (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c1 c2 h1t h2t hnode
+          exact hwf.claimMutex t c1 c2 h1t h2t hnode
 
   | retireClaim cid =>
     dsimp only at hstep
@@ -705,8 +759,7 @@ theorem step_preserves_wellFormed
         rcases hc with rfl | hc'
         · exact hretEx
         · exact hwf.vocabIntegrity.2.2 c hc'
-      · intro t ht c1 c2 hc1 hc2 hnode
-        simp only [GraphState.lastRecordedAt, nextEvent] at ht
+      · intro t c1 c2 hc1 hc2 hnode
         have toOld : ∀ c,
             c ∈ ({ s with events := nextEvent s now :: s.events,
                           claims := { eventId := (nextEvent s now).eventId, claimId := cid,
@@ -714,15 +767,15 @@ theorem step_preserves_wellFormed
                                       kind := kRetired, expiresAt := old.expiresAt } :: s.claims }).activeClaims t →
             c ∈ s.activeClaims t := by
           intro c hc
-          simp only [GraphState.activeClaims, List.mem_filter, List.mem_cons,
-                     Bool.and_eq_true, Bool.not_eq_true'] at hc ⊢
-          rcases hc.1 with rfl | hcm
-          · simp [kRetired, kLease] at hc
-          · refine ⟨hcm, ⟨⟨hc.2.1.1, ?_⟩, hc.2.2⟩⟩
-            have hr := hc.2.1.2
+          have hc' := (activeClaims_exact _ t c).mp hc
+          have hlast : maxTs s.lastRecordedAt now < c.expiresAt := hc'.2.2.2.1
+          rcases List.mem_cons.mp hc'.1 with rfl | hcm
+          · simp [kRetired, kLease] at hc'
+          · have hr := hc'.2.2.1
             simp only [GraphState.claimRetired, List.any_cons, Bool.or_eq_false_iff] at hr
-            exact hr.2
-        exact hwf.claimMutex t (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c1 c2 (toOld c1 hc1) (toOld c2 hc2) hnode
+            exact (activeClaims_exact s t c).mpr
+              ⟨hcm, hc'.2.1, hr.2, ((maxTs_lt_iff _ _ _).mp hlast).1, hc'.2.2.2.2⟩
+        exact hwf.claimMutex t c1 c2 (toOld c1 hc1) (toOld c2 hc2) hnode
 
   | transferClaim oldCid newHolder newExp newCid =>
     dsimp only at hstep
@@ -745,15 +798,14 @@ theorem step_preserves_wellFormed
           simp only [Bool.and_eq_true, beq_iff_eq] at holdPred
           have holdCid : old.claimId = oldCid := holdPred.1
           have holdKind : old.kind = kLease := holdPred.2
+          have holdExp : maxTs s.lastRecordedAt now < old.expiresAt := Int.not_le.mp hnotexp
           have holdActive : old ∈ s.activeClaims (nextEvent s now).recordedAt := by
-            simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true,
-                       Bool.not_eq_true', decide_eq_true_eq]
-            refine ⟨holdMem, ⟨⟨by simp [holdKind], ?_⟩, ?_⟩⟩
-            · rw [holdCid]
-              cases hr : s.claimRetired oldCid with
-              | false => rfl
-              | true => exact absurd hr hnotret
-            · exact Int.not_le.mp hnotexp
+            refine (activeClaims_exact s _ old).mpr
+              ⟨holdMem, holdKind, ?_, ((maxTs_lt_iff _ _ _).mp holdExp).1, holdExp⟩
+            rw [holdCid]
+            cases hr : s.claimRetired oldCid with
+            | false => rfl
+            | true => exact absurd hr hnotret
           refine ⟨monotonicClock_cons s now hwf.monotonicClock, hwf.seedLocked, ?_, ?_, noDangling_always _⟩
           · refine ⟨hwf.vocabIntegrity.1, hwf.vocabIntegrity.2.1, ?_⟩
             intro c hc
@@ -762,8 +814,7 @@ theorem step_preserves_wellFormed
             · exact hleaseEx
             · exact hretEx
             · exact hwf.vocabIntegrity.2.2 c hc'
-          · intro t ht c1 c2 hc1 hc2 hnode
-            simp only [GraphState.lastRecordedAt, nextEvent] at ht
+          · intro t c1 c2 hc1 hc2 hnode
             let acqRow : ClaimRow :=
               { eventId := (nextEvent s now).eventId, claimId := newCid, nodeId := old.nodeId,
                 holder := newHolder, kind := kLease, expiresAt := newExp }
@@ -775,43 +826,35 @@ theorem step_preserves_wellFormed
                               claims := acqRow :: retRow :: s.claims }).activeClaims t →
                 c = acqRow ∨ (c ∈ s.activeClaims t ∧ c ∈ s.activeClaims (nextEvent s now).recordedAt ∧ c.claimId ≠ oldCid) := by
               intro c hc
-              simp only [GraphState.activeClaims, List.mem_filter, List.mem_cons,
-                         Bool.and_eq_true, Bool.not_eq_true'] at hc
-              rcases hc.1 with rfl | rfl | hcm
+              have hc' := (activeClaims_exact _ t c).mp hc
+              have hlast : maxTs s.lastRecordedAt now < c.expiresAt := hc'.2.2.2.1
+              have hclock : s.lastRecordedAt < c.expiresAt := ((maxTs_lt_iff _ _ _).mp hlast).1
+              rcases List.mem_cons.mp hc'.1 with rfl | hmem
               · exact Or.inl rfl
-              · simp [retRow, kRetired, kLease] at hc
-              · right
-                have hr := hc.2.1.2
-                simp only [GraphState.claimRetired, List.any_cons, Bool.or_eq_false_iff,
-                           acqRow, retRow, kLease, kRetired, beq_self_eq_true, Bool.and_true,
-                           beq_eq_false_iff_ne] at hr
-                have hne : oldCid ≠ c.claimId := hr.2.1
-                have hsret : s.claimRetired c.claimId = false := hr.2.2
-                have hexp : t < c.expiresAt := by
-                  have := hc.2.2
-                  simp only [decide_eq_true_eq] at this
-                  exact this
-                refine ⟨?_, ?_, Ne.symm hne⟩
-                · simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true,
-                             Bool.not_eq_true', decide_eq_true_eq]
-                  exact ⟨hcm, ⟨⟨hc.2.1.1, hsret⟩, hexp⟩⟩
-                · simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true,
-                             Bool.not_eq_true', decide_eq_true_eq]
-                  exact ⟨hcm, ⟨⟨hc.2.1.1, hsret⟩, Int.lt_of_le_of_lt ht hexp⟩⟩
+              · rcases List.mem_cons.mp hmem with rfl | hcm
+                · simp [retRow, kRetired, kLease] at hc'
+                · right
+                  have hr := hc'.2.2.1
+                  simp only [GraphState.claimRetired, List.any_cons, Bool.or_eq_false_iff,
+                             acqRow, retRow, kLease, kRetired, beq_self_eq_true, Bool.and_true,
+                             beq_eq_false_iff_ne] at hr
+                  have hne : oldCid ≠ c.claimId := hr.2.1
+                  have hsret : s.claimRetired c.claimId = false := hr.2.2
+                  exact ⟨(activeClaims_exact s t c).mpr ⟨hcm, hc'.2.1, hsret, hclock, hc'.2.2.2.2⟩,
+                         (activeClaims_exact s _ c).mpr ⟨hcm, hc'.2.1, hsret, hclock, hlast⟩,
+                         Ne.symm hne⟩
             rcases unpack c1 hc1 with rfl | ⟨h1t, h1ev, h1ne⟩ <;>
               rcases unpack c2 hc2 with rfl | ⟨h2t, h2ev, h2ne⟩
             · rfl
             · exfalso
               have heq := hwf.claimMutex (nextEvent s now).recordedAt
-                (le_maxTs_left s.lastRecordedAt now)
                 c2 old h2ev holdActive (by simpa [acqRow] using hnode.symm)
               exact h2ne (heq.trans holdCid)
             · exfalso
               have heq := hwf.claimMutex (nextEvent s now).recordedAt
-                (le_maxTs_left s.lastRecordedAt now)
                 c1 old h1ev holdActive (by simpa [acqRow] using hnode)
               exact h1ne (heq.trans holdCid)
-            · exact hwf.claimMutex t (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c1 c2 h1t h2t hnode
+            · exact hwf.claimMutex t c1 c2 h1t h2t hnode
 
 theorem step_event_id_and_clock (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
     (h : step s now op = .ok (eid, s')) :
@@ -889,7 +932,7 @@ def EdgeTombstoneIsLatest (s : GraphState) : Prop :=
     ∃ r, s.edges.find? (fun e => e.edgeId == eid) = some r ∧ r.kind = kRetired
 
 def ActiveLeaseIsLatest (s : GraphState) : Prop :=
-  ∀ t : Timestamp, s.lastRecordedAt ≤ t → ∀ c ∈ s.activeClaims t,
+  ∀ t : Timestamp, ∀ c ∈ s.activeClaims t,
     s.claims.find? (fun r => r.nodeId == c.nodeId && r.kind == kLease) = some c
 
 structure LatestRows (s : GraphState) : Prop where
@@ -921,15 +964,18 @@ private theorem activeLease_same_claims (s : GraphState) (now : Timestamp)
     (v : List VocabRow) (n : List NodeRow) (e : List EdgeRow) (h : ActiveLeaseIsLatest s) :
     ActiveLeaseIsLatest
       { s with events := nextEvent s now :: s.events, vocab := v, nodes := n, edges := e } := by
-  intro t ht c hc
-  simp only [GraphState.lastRecordedAt, nextEvent] at ht
-  exact h t (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c hc
+  intro t c hc
+  have heq := activeClaims_same_claims s
+    { s with events := nextEvent s now :: s.events, vocab := v, nodes := n, edges := e }
+    now t rfl rfl
+  rw [heq] at hc
+  exact h (maxTs now t) c hc
 
 theorem init_latestRows (t0 : Timestamp) : LatestRows (GraphState.init t0) := by
   constructor
   · intro eid h
     simp [GraphState.init, GraphState.edgeRetired] at h
-  · intro t _ c hc
+  · intro t c hc
     simp [GraphState.activeClaims, GraphState.init] at hc
 
 theorem step_preserves_latestRows
@@ -988,31 +1034,24 @@ theorem step_preserves_latestRows
       simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
       rcases hstep with ⟨rfl, rfl⟩
       refine ⟨hl.edgeTombstone, ?_⟩
-      intro t ht c hc
-      simp only [GraphState.lastRecordedAt, nextEvent] at ht
-      have hc' := hc
-      simp only [GraphState.activeClaims, List.mem_filter, List.mem_cons, Bool.and_eq_true,
-                 Bool.not_eq_true', decide_eq_true_eq] at hc'
-      rcases hc'.1 with rfl | hcm
+      intro t c hc
+      have hc' := (activeClaims_exact _ t c).mp hc
+      have hlast : maxTs s.lastRecordedAt now < c.expiresAt := hc'.2.2.2.1
+      have hclock : s.lastRecordedAt < c.expiresAt := ((maxTs_lt_iff _ _ _).mp hlast).1
+      rcases List.mem_cons.mp hc'.1 with rfl | hcm
       · exact List.find?_cons_of_pos (by simp)
       · have hret : s.claimRetired c.claimId = false := by
-          have hr := hc'.2.1.2
+          have hr := hc'.2.2.1
           simp only [GraphState.claimRetired, List.any_cons, Bool.or_eq_false_iff] at hr
           exact hr.2
-        have hold : c ∈ s.activeClaims t := by
-          simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true,
-                     Bool.not_eq_true', decide_eq_true_eq]
-          exact ⟨hcm, ⟨hc'.2.1.1, hret⟩, hc'.2.2⟩
-        have hfind := hl.activeLease t
-          (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c hold
+        have hfind := hl.activeLease t c
+          ((activeClaims_exact s t c).mpr ⟨hcm, hc'.2.1, hret, hclock, hc'.2.2.2.2⟩)
         by_cases hn : nid = c.nodeId
         · exfalso
           apply hnoact
           simp only [GraphState.nodeHasActiveClaim, List.any_eq_true]
-          refine ⟨c, ?_, by simp [hn]⟩
-          simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true,
-                     Bool.not_eq_true', decide_eq_true_eq]
-          exact ⟨hcm, ⟨hc'.2.1.1, hret⟩, Int.lt_of_le_of_lt ht hc'.2.2⟩
+          exact ⟨c, (activeClaims_exact s _ c).mpr ⟨hcm, hc'.2.1, hret, hclock, hlast⟩,
+                 by simp [hn]⟩
         · rw [List.find?_cons_of_neg (by simp [hn])]
           exact hfind
 
@@ -1024,23 +1063,18 @@ theorem step_preserves_latestRows
       simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
       rcases hstep with ⟨rfl, rfl⟩
       refine ⟨hl.edgeTombstone, ?_⟩
-      intro t ht c hc
-      simp only [GraphState.lastRecordedAt, nextEvent] at ht
-      have hc' := hc
-      simp only [GraphState.activeClaims, List.mem_filter, List.mem_cons, Bool.and_eq_true,
-                 Bool.not_eq_true', decide_eq_true_eq] at hc'
-      rcases hc'.1 with rfl | hcm
+      intro t c hc
+      have hc' := (activeClaims_exact _ t c).mp hc
+      have hlast : maxTs s.lastRecordedAt now < c.expiresAt := hc'.2.2.2.1
+      rcases List.mem_cons.mp hc'.1 with rfl | hcm
       · simp [kRetired, kLease] at hc'
       · have hret : s.claimRetired c.claimId = false := by
-          have hr := hc'.2.1.2
+          have hr := hc'.2.2.1
           simp only [GraphState.claimRetired, List.any_cons, Bool.or_eq_false_iff] at hr
           exact hr.2
-        have hold : c ∈ s.activeClaims t := by
-          simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true,
-                     Bool.not_eq_true', decide_eq_true_eq]
-          exact ⟨hcm, ⟨hc'.2.1.1, hret⟩, hc'.2.2⟩
-        have hfind := hl.activeLease t
-          (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c hold
+        have hfind := hl.activeLease t c
+          ((activeClaims_exact s t c).mpr
+            ⟨hcm, hc'.2.1, hret, ((maxTs_lt_iff _ _ _).mp hlast).1, hc'.2.2.2.2⟩)
         rw [List.find?_cons_of_neg (by simp [kRetired, kLease])]
         exact hfind
 
@@ -1061,45 +1095,40 @@ theorem step_preserves_latestRows
           simp only [Bool.and_eq_true, beq_iff_eq] at holdPred
           have holdCid : old.claimId = oldCid := holdPred.1
           have holdKind : old.kind = kLease := holdPred.2
+          have holdExp : maxTs s.lastRecordedAt now < old.expiresAt := Int.not_le.mp hnotexp
           have holdActive : old ∈ s.activeClaims (nextEvent s now).recordedAt := by
-            simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true,
-                       Bool.not_eq_true', decide_eq_true_eq]
-            refine ⟨holdMem, ⟨⟨by simp [holdKind], ?_⟩, ?_⟩⟩
-            · rw [holdCid]
-              cases hr : s.claimRetired oldCid with
-              | false => rfl
-              | true => exact absurd hr hnotret
-            · exact Int.not_le.mp hnotexp
-          have holdFind := hl.activeLease (nextEvent s now).recordedAt
-            (le_maxTs_left s.lastRecordedAt now) old holdActive
+            refine (activeClaims_exact s _ old).mpr
+              ⟨holdMem, holdKind, ?_, ((maxTs_lt_iff _ _ _).mp holdExp).1, holdExp⟩
+            rw [holdCid]
+            cases hr : s.claimRetired oldCid with
+            | false => rfl
+            | true => exact absurd hr hnotret
+          have holdFind := hl.activeLease (nextEvent s now).recordedAt old holdActive
           refine ⟨hl.edgeTombstone, ?_⟩
-          intro t ht c hc
-          simp only [GraphState.lastRecordedAt, nextEvent] at ht
-          have hc' := hc
-          simp only [GraphState.activeClaims, List.mem_filter, List.mem_cons, Bool.and_eq_true,
-                     Bool.not_eq_true', decide_eq_true_eq] at hc'
-          rcases hc'.1 with rfl | rfl | hcm
+          intro t c hc
+          have hc' := (activeClaims_exact _ t c).mp hc
+          have hlast : maxTs s.lastRecordedAt now < c.expiresAt := hc'.2.2.2.1
+          rcases List.mem_cons.mp hc'.1 with rfl | hmem
           · exact List.find?_cons_of_pos (by simp)
-          · simp [kRetired, kLease] at hc'
-          · have hr := hc'.2.1.2
-            simp only [GraphState.claimRetired, List.any_cons, Bool.or_eq_false_iff,
-                       kLease, kRetired, beq_self_eq_true, Bool.and_true,
-                       beq_eq_false_iff_ne] at hr
-            have hne : oldCid ≠ c.claimId := hr.2.1
-            have hret : s.claimRetired c.claimId = false := hr.2.2
-            have hold : c ∈ s.activeClaims t := by
-              simp only [GraphState.activeClaims, List.mem_filter, Bool.and_eq_true,
-                         Bool.not_eq_true', decide_eq_true_eq]
-              exact ⟨hcm, ⟨hc'.2.1.1, hret⟩, hc'.2.2⟩
-            have hfind := hl.activeLease t
-              (Int.le_trans (le_maxTs_left s.lastRecordedAt now) ht) c hold
-            by_cases hn : old.nodeId = c.nodeId
-            · exfalso
-              rw [hn, hfind] at holdFind
-              exact hne ((congrArg ClaimRow.claimId (Option.some.inj holdFind)).trans holdCid).symm
-            · rw [List.find?_cons_of_neg (by simp [hn]),
-                  List.find?_cons_of_neg (by simp [kRetired, kLease])]
-              exact hfind
+          · rcases List.mem_cons.mp hmem with rfl | hcm
+            · simp [kRetired, kLease] at hc'
+            · have hr := hc'.2.2.1
+              simp only [GraphState.claimRetired, List.any_cons, Bool.or_eq_false_iff,
+                         kLease, kRetired, beq_self_eq_true, Bool.and_true,
+                         beq_eq_false_iff_ne] at hr
+              have hne : oldCid ≠ c.claimId := hr.2.1
+              have hret : s.claimRetired c.claimId = false := hr.2.2
+              have hfind := hl.activeLease t c
+                ((activeClaims_exact s t c).mpr
+                  ⟨hcm, hc'.2.1, hret, ((maxTs_lt_iff _ _ _).mp hlast).1, hc'.2.2.2.2⟩)
+              by_cases hn : old.nodeId = c.nodeId
+              · exfalso
+                rw [hn, hfind] at holdFind
+                exact hne
+                  ((congrArg ClaimRow.claimId (Option.some.inj holdFind)).trans holdCid).symm
+              · rw [List.find?_cons_of_neg (by simp [hn]),
+                    List.find?_cons_of_neg (by simp [kRetired, kLease])]
+                exact hfind
 
 theorem edgeRetired_iff_latest_row (s : GraphState) (h : EdgeTombstoneIsLatest s) (eid : EdgeId) :
     s.edgeRetired eid = true ↔
@@ -1113,7 +1142,7 @@ theorem edgeRetired_iff_latest_row (s : GraphState) (h : EdgeTombstoneIsLatest s
     exact ⟨r, hm, hp, hk⟩
 
 theorem nodeHasActiveClaim_iff_latest_lease (s : GraphState) (h : ActiveLeaseIsLatest s)
-    (nid : NodeId) (t : Timestamp) (ht : s.lastRecordedAt ≤ t) :
+    (nid : NodeId) (t : Timestamp) :
     s.nodeHasActiveClaim nid t = true ↔
       ∃ c, s.claims.find? (fun r => r.nodeId == nid && r.kind == kLease) = some c ∧
         c ∈ s.activeClaims t := by
@@ -1121,7 +1150,7 @@ theorem nodeHasActiveClaim_iff_latest_lease (s : GraphState) (h : ActiveLeaseIsL
   · intro hact
     simp only [GraphState.nodeHasActiveClaim, List.any_eq_true, beq_iff_eq] at hact
     have ⟨c, hc, hn⟩ := hact
-    have hfind := h t ht c hc
+    have hfind := h t c hc
     rw [hn] at hfind
     exact ⟨c, hfind, hc⟩
   · intro ⟨c, hfind, hc⟩
@@ -1131,11 +1160,11 @@ theorem nodeHasActiveClaim_iff_latest_lease (s : GraphState) (h : ActiveLeaseIsL
     exact ⟨c, hc, hp.1⟩
 
 theorem active_lease_unique_per_node (s : GraphState) (h : ActiveLeaseIsLatest s)
-    (t : Timestamp) (ht : s.lastRecordedAt ≤ t) (c1 c2 : ClaimRow)
+    (t : Timestamp) (c1 c2 : ClaimRow)
     (h1 : c1 ∈ s.activeClaims t) (h2 : c2 ∈ s.activeClaims t)
     (hnode : c1.nodeId = c2.nodeId) : c1 = c2 := by
-  have f1 := h t ht c1 h1
-  have f2 := h t ht c2 h2
+  have f1 := h t c1 h1
+  have f2 := h t c2 h2
   rw [hnode, f2] at f1
   exact (Option.some.inj f1).symm
 
@@ -1558,7 +1587,7 @@ theorem leaseOn_none_iff (s : GraphState) (nid : NodeId) (t : Timestamp) :
   simp [GraphState.leaseOn, GraphState.nodeHasActiveClaim]
 
 theorem leaseOn_is_the_active_lease (s : GraphState) (h : ActiveLeaseIsLatest s)
-    (t : Timestamp) (ht : s.lastRecordedAt ≤ t) (c : ClaimRow) (hc : c ∈ s.activeClaims t) :
+    (t : Timestamp) (c : ClaimRow) (hc : c ∈ s.activeClaims t) :
     s.leaseOn c.nodeId t = some c := by
   cases hl : s.leaseOn c.nodeId t with
   | none =>
@@ -1567,15 +1596,79 @@ theorem leaseOn_is_the_active_lease (s : GraphState) (h : ActiveLeaseIsLatest s)
     exact absurd rfl (hno c hc)
   | some c' =>
     have ⟨hm, hn⟩ := leaseOn_some s c.nodeId t c' hl
-    rw [active_lease_unique_per_node s h t ht c' c hm hc hn]
+    rw [active_lease_unique_per_node s h t c' c hm hc hn]
 
 theorem nodeHasActiveClaim_mono (s : GraphState) (nid : NodeId) (t t' : Timestamp) (h : t ≤ t')
     (hf : s.nodeHasActiveClaim nid t = false) : s.nodeHasActiveClaim nid t' = false := by
-  simp only [GraphState.nodeHasActiveClaim, GraphState.activeClaims, List.any_filter,
-    List.any_eq_false, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true',
-    not_and] at hf ⊢
-  intro c hc hk hlt
-  exact hf c hc ⟨hk.1, Int.lt_of_le_of_lt h hk.2⟩ hlt
+  simp only [GraphState.nodeHasActiveClaim, List.any_eq_false, beq_iff_eq] at hf ⊢
+  intro c hc
+  have hc' := (activeClaims_exact s t' c).mp hc
+  exact hf c ((activeClaims_exact s t c).mpr
+    ⟨hc'.1, hc'.2.1, hc'.2.2.1, hc'.2.2.2.1, Int.lt_of_le_of_lt h hc'.2.2.2.2⟩)
+
+private theorem filter_sublist_filter {α : Type} (p q : α → Bool)
+    (h : ∀ a, p a = true → q a = true) (l : List α) : (l.filter p).Sublist (l.filter q) := by
+  induction l with
+  | nil => exact List.Sublist.refl []
+  | cons x xs ih =>
+    cases hp : p x with
+    | true =>
+      rw [List.filter_cons_of_pos hp, List.filter_cons_of_pos (h x hp)]
+      exact List.Sublist.cons_cons x ih
+    | false =>
+      rw [List.filter_cons_of_neg (Bool.eq_false_iff.mp hp)]
+      cases hq : q x with
+      | true =>
+        rw [List.filter_cons_of_pos hq]
+        exact List.Sublist.cons x ih
+      | false =>
+        rw [List.filter_cons_of_neg (Bool.eq_false_iff.mp hq)]
+        exact ih
+
+theorem activeClaims_mono (s : GraphState) (t t' : Timestamp) (h : t ≤ t') :
+    (s.activeClaims t').Sublist (s.activeClaims t) := by
+  unfold GraphState.activeClaims
+  apply filter_sublist_filter
+  intro c hc
+  simp only [Bool.and_eq_true, decide_eq_true_eq, maxTs_lt_iff] at hc ⊢
+  exact ⟨hc.1, hc.2.1, Int.lt_of_le_of_lt h hc.2.2⟩
+
+theorem activeClaims_clamp (s : GraphState) (now : Timestamp) :
+    s.activeClaims now = s.activeClaims (maxTs s.lastRecordedAt now) := by
+  simp only [GraphState.activeClaims, maxTs_eq_right (le_maxTs_left s.lastRecordedAt now)]
+
+theorem activeClaims_below_clock (s : GraphState) (now : Timestamp)
+    (h : now ≤ s.lastRecordedAt) : s.activeClaims now = s.activeClaims s.lastRecordedAt := by
+  rw [activeClaims_clamp s now, maxTs_eq_left h]
+
+theorem nodeHasActiveClaim_clamp (s : GraphState) (nid : NodeId) (now : Timestamp) :
+    s.nodeHasActiveClaim nid now = s.nodeHasActiveClaim nid (maxTs s.lastRecordedAt now) := by
+  simp only [GraphState.nodeHasActiveClaim, ← activeClaims_clamp]
+
+theorem nodeHasActiveClaim_below_clock (s : GraphState) (nid : NodeId) (now : Timestamp)
+    (h : now ≤ s.lastRecordedAt) :
+    s.nodeHasActiveClaim nid now = s.nodeHasActiveClaim nid s.lastRecordedAt := by
+  rw [nodeHasActiveClaim_clamp s nid now, maxTs_eq_left h]
+
+theorem leaseOn_clamp (s : GraphState) (nid : NodeId) (now : Timestamp) :
+    s.leaseOn nid now = s.leaseOn nid (maxTs s.lastRecordedAt now) := by
+  simp only [GraphState.leaseOn, ← activeClaims_clamp]
+
+theorem leaseOn_below_clock (s : GraphState) (nid : NodeId) (now : Timestamp)
+    (h : now ≤ s.lastRecordedAt) : s.leaseOn nid now = s.leaseOn nid s.lastRecordedAt := by
+  rw [leaseOn_clamp s nid now, maxTs_eq_left h]
+
+theorem unclaimedNodes_clamp (s : GraphState) (allOf noneOf : List Kind) (now : Timestamp)
+    (limit : Nat) :
+    s.unclaimedNodes allOf noneOf now limit =
+      s.unclaimedNodes allOf noneOf (maxTs s.lastRecordedAt now) limit := by
+  simp only [GraphState.unclaimedNodes, ← nodeHasActiveClaim_clamp]
+
+theorem unclaimedNodes_below_clock (s : GraphState) (allOf noneOf : List Kind)
+    (now : Timestamp) (limit : Nat) (h : now ≤ s.lastRecordedAt) :
+    s.unclaimedNodes allOf noneOf now limit =
+      s.unclaimedNodes allOf noneOf s.lastRecordedAt limit := by
+  rw [unclaimedNodes_clamp s allOf noneOf now limit, maxTs_eq_left h]
 
 theorem acquireClaim_ok_of_unclaimed (s : GraphState) (t now : Timestamp) (nid : NodeId)
     (holder : String) (exp : Timestamp) (cid : ClaimId)
@@ -1587,6 +1680,133 @@ theorem acquireClaim_ok_of_unclaimed (s : GraphState) (t now : Timestamp) (nid :
   have hnle : ¬ exp ≤ maxTs s.lastRecordedAt now := Int.not_le.mpr hexp
   have hfree' := nodeHasActiveClaim_mono s nid t _ ht hfree
   simp [step, nextEvent, hactive.1, hactive.2, hfresh, hnle, hfree']
+
+theorem acquireClaim_ok_of_unclaimed_now (s : GraphState) (now : Timestamp) (nid : NodeId)
+    (holder : String) (exp : Timestamp) (cid : ClaimId)
+    (hactive : s.nodeActive nid = true) (hfree : s.nodeHasActiveClaim nid now = false)
+    (hfresh : s.claimExists cid = false) (hexp : maxTs s.lastRecordedAt now < exp) :
+    ∃ s', step s now (.acquireClaim nid holder exp cid) = .ok (s.lastEventId + 1, s') :=
+  acquireClaim_ok_of_unclaimed s now now nid holder exp cid
+    (le_maxTs_right s.lastRecordedAt now) hactive hfree hfresh hexp
+
+theorem leaseOn_none_iff_acquire_ok (s : GraphState) (now : Timestamp) (nid : NodeId)
+    (holder : String) (exp : Timestamp) (cid : ClaimId)
+    (hactive : s.nodeActive nid = true) (hfresh : s.claimExists cid = false)
+    (hexp : maxTs s.lastRecordedAt now < exp) :
+    s.leaseOn nid now = none ↔
+      ∃ s', step s now (.acquireClaim nid holder exp cid) = .ok (s.lastEventId + 1, s') := by
+  constructor
+  · intro hnone
+    exact acquireClaim_ok_of_unclaimed_now s now nid holder exp cid hactive
+      ((leaseOn_none_iff s nid now).mp hnone) hfresh hexp
+  · intro ⟨s', hs'⟩
+    rw [leaseOn_none_iff, nodeHasActiveClaim_clamp]
+    unfold step at hs'
+    dsimp only at hs'
+    repeat (any_goals (first | contradiction | split at hs'))
+    next hheld =>
+      cases hf : s.nodeHasActiveClaim nid (maxTs s.lastRecordedAt now) with
+      | false => rfl
+      | true => exact absurd hf hheld
+
+theorem acquireClaim_conflict_of_leaseOn (s : GraphState) (now : Timestamp) (nid : NodeId)
+    (holder : String) (exp : Timestamp) (cid : ClaimId) (c : ClaimRow)
+    (hactive : s.nodeActive nid = true) (hfresh : s.claimExists cid = false)
+    (hexp : maxTs s.lastRecordedAt now < exp) (h : s.leaseOn nid now = some c) :
+    step s now (.acquireClaim nid holder exp cid) =
+      .error (.claimConflict "CONFLICT: node already holds an active lease") := by
+  simp only [GraphState.nodeActive, Bool.and_eq_true, Bool.not_eq_true'] at hactive
+  have hnle : ¬ exp ≤ maxTs s.lastRecordedAt now := Int.not_le.mpr hexp
+  have hheld : s.nodeHasActiveClaim nid (maxTs s.lastRecordedAt now) = true := by
+    rw [← nodeHasActiveClaim_clamp]
+    cases hf : s.nodeHasActiveClaim nid now with
+    | true => rfl
+    | false =>
+      rw [(leaseOn_none_iff s nid now).mpr hf] at h
+      contradiction
+  simp [step, nextEvent, hactive.1, hactive.2, hfresh, hnle, hheld]
+
+theorem acquireClaim_ok_iff (s : GraphState) (now : Timestamp) (nid : NodeId)
+    (holder : String) (exp : Timestamp) (cid : ClaimId) :
+    (∃ s', step s now (.acquireClaim nid holder exp cid) = .ok (s.lastEventId + 1, s')) ↔
+      s.nodeActive nid = true ∧ s.claimExists cid = false ∧
+        maxTs s.lastRecordedAt now < exp ∧ s.leaseOn nid now = none := by
+  constructor
+  · intro ⟨s', h⟩
+    have hok := h
+    unfold step at h
+    dsimp only at h
+    split at h; · contradiction
+    next hex =>
+      split at h; · contradiction
+      next hret =>
+        split at h; · contradiction
+        next hfresh =>
+          split at h; · contradiction
+          next hexp =>
+            have hactive : s.nodeActive nid = true := by
+              simp only [GraphState.nodeActive, Bool.and_eq_true, Bool.not_eq_true']
+              exact ⟨by simpa using hex, Bool.eq_false_iff.mpr hret⟩
+            have hfresh' : s.claimExists cid = false := Bool.eq_false_iff.mpr hfresh
+            have hexp' : maxTs s.lastRecordedAt now < exp := Int.not_le.mp hexp
+            exact ⟨hactive, hfresh', hexp',
+              (leaseOn_none_iff_acquire_ok s now nid holder exp cid hactive hfresh' hexp').mpr
+                ⟨s', hok⟩⟩
+  · intro ⟨hactive, hfresh, hexp, hnone⟩
+    exact (leaseOn_none_iff_acquire_ok s now nid holder exp cid hactive hfresh hexp).mp hnone
+
+theorem retireClaim_ok_of_active (s : GraphState) (now t : Timestamp) (c : ClaimRow)
+    (hc : c ∈ s.activeClaims t) :
+    ∃ s', step s now (.retireClaim c.claimId) = .ok (s.lastEventId + 1, s') := by
+  have ha := (activeClaims_exact s t c).mp hc
+  cases hl : s.claimLease c.claimId with
+  | none =>
+    simp only [GraphState.claimLease, List.find?_eq_none, Bool.and_eq_true, beq_iff_eq,
+      not_and] at hl
+    exact absurd ha.2.1 (hl c ha.1 rfl)
+  | some old => simp [step, nextEvent, hl, ha.2.2.1]
+
+theorem transferClaim_ok_iff_active (s : GraphState) (now : Timestamp) (oldCid : ClaimId)
+    (newHolder : String) (newExp : Timestamp) (newCid : ClaimId)
+    (hfresh : s.claimExists newCid = false) (hexp : maxTs s.lastRecordedAt now < newExp) :
+    (∃ c, s.claimLease oldCid = some c ∧ c ∈ s.activeClaims now ∧
+        s.nodeRetired c.nodeId = false) ↔
+      ∃ s', step s now (.transferClaim oldCid newHolder newExp newCid) =
+        .ok (s.lastEventId + 1, s') := by
+  have hnle : ¬ newExp ≤ maxTs s.lastRecordedAt now := Int.not_le.mpr hexp
+  constructor
+  · intro ⟨c, hlease, hact, hnode⟩
+    have ⟨hmem, hpred⟩ := find?_eq_some_mem_and_pred hlease
+    simp only [Bool.and_eq_true, beq_iff_eq] at hpred
+    have ha := (activeClaims_exact s now c).mp hact
+    have hret : s.claimRetired oldCid = false := hpred.1 ▸ ha.2.2.1
+    have hlive : ¬ c.expiresAt ≤ maxTs s.lastRecordedAt now :=
+      Int.not_le.mpr ((maxTs_lt_iff _ _ _).mpr ha.2.2.2)
+    have hne : newCid ≠ oldCid := by
+      intro heq
+      simp only [GraphState.claimExists, List.any_eq_false, beq_iff_eq] at hfresh
+      exact hfresh c hmem (hpred.1.trans heq.symm)
+    simp [step, nextEvent, hlease, hret, hnode, hlive, hfresh, hne, hnle]
+  · intro ⟨s', hs'⟩
+    unfold step at hs'
+    dsimp only at hs'
+    split at hs'; · contradiction
+    next old hlease =>
+      split at hs'; · contradiction
+      next hnotret =>
+        split at hs'; · contradiction
+        next hnotnode =>
+          split at hs'; · contradiction
+          next hnotexp =>
+            have ⟨hmem, hpred⟩ := find?_eq_some_mem_and_pred hlease
+            simp only [Bool.and_eq_true, beq_iff_eq] at hpred
+            have hexpOld : maxTs s.lastRecordedAt now < old.expiresAt := Int.not_le.mp hnotexp
+            have hret : s.claimRetired old.claimId = false := by
+              rw [hpred.1]
+              exact Bool.eq_false_iff.mpr hnotret
+            exact ⟨old, hlease, (activeClaims_exact s now old).mpr
+              ⟨hmem, hpred.2, hret, (maxTs_lt_iff _ _ _).mp hexpOld⟩,
+              Bool.eq_false_iff.mpr hnotnode⟩
 
 theorem acquire_then_claimed (s s' : GraphState) (now : Timestamp) (nid : NodeId)
     (holder : String) (exp : Timestamp) (cid : ClaimId) (eid : EventId)
@@ -1600,16 +1820,68 @@ theorem acquire_then_claimed (s s' : GraphState) (now : Timestamp) (nid : NodeId
     rcases h with ⟨_, rfl⟩
     have hfresh : s.claimExists cid = false := by simpa using h3
     simp only [GraphState.claimExists, List.any_eq_false, beq_iff_eq] at hfresh
-    simp only [GraphState.nodeHasActiveClaim, GraphState.activeClaims, List.any_eq_true,
-      List.mem_filter, beq_iff_eq]
-    refine ⟨_, ⟨List.mem_cons_self, ?_⟩, rfl⟩
-    simp only [GraphState.claimRetired, List.any_cons, Bool.and_eq_true, beq_iff_eq,
-      Bool.not_eq_true', decide_eq_true_eq, Bool.or_eq_false_iff]
-    refine ⟨⟨trivial, ⟨?_, ?_⟩⟩, ht⟩
-    · simp [kLease, kRetired]
-    · simp only [List.any_eq_false, Bool.and_eq_true, beq_iff_eq, not_and]
-      intro c hc hcid
-      exact absurd hcid (hfresh c hc)
+    simp only [GraphState.nodeHasActiveClaim, List.any_eq_true, beq_iff_eq]
+    refine ⟨_, (activeClaims_exact _ t _).mpr
+      ⟨List.mem_cons_self, rfl, ?_, Int.not_le.mp h4, ht⟩, rfl⟩
+    simp only [GraphState.claimRetired, List.any_cons, Bool.or_eq_false_iff]
+    refine ⟨by simp [kLease, kRetired], ?_⟩
+    simp only [List.any_eq_false, Bool.and_eq_true, beq_iff_eq, not_and]
+    intro c hc hcid
+    exact absurd hcid (hfresh c hc)
+
+theorem transfer_then_leaseOn (s s' : GraphState) (now : Timestamp) (oldCid : ClaimId)
+    (newHolder : String) (newExp : Timestamp) (newCid : ClaimId) (eid : EventId)
+    (old : ClaimRow)
+    (h : step s now (.transferClaim oldCid newHolder newExp newCid) = .ok (eid, s'))
+    (hold : s.claimLease oldCid = some old) (t : Timestamp) (ht : t < newExp) :
+    s'.leaseOn old.nodeId t =
+      some { eventId := eid, claimId := newCid, nodeId := old.nodeId, holder := newHolder,
+             kind := kLease, expiresAt := newExp } := by
+  unfold step at h
+  dsimp only at h
+  split at h; · contradiction
+  next old' hlease =>
+    have hsame : old' = old := Option.some.inj (hlease.symm.trans hold)
+    subst hsame
+    split at h; · contradiction
+    split at h; · contradiction
+    split at h; · contradiction
+    split at h; · contradiction
+    next hfresh =>
+      split at h; · contradiction
+      next hexp =>
+        simp only [Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl⟩
+        simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hfresh
+        have hnone : ∀ c ∈ s.claims, c.claimId ≠ newCid := by
+          have hex := Bool.eq_false_iff.mpr hfresh.1
+          simp only [GraphState.claimExists, List.any_eq_false, beq_iff_eq] at hex
+          exact hex
+        unfold GraphState.leaseOn GraphState.activeClaims
+        rw [List.filter_cons_of_pos, List.find?_cons_of_pos]
+        · exact beq_self_eq_true old'.nodeId
+        · simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_self_eq_true,
+            true_and, maxTs_lt_iff]
+          refine ⟨?_, Int.not_le.mp hexp, ht⟩
+          simp only [GraphState.claimRetired, List.any_cons, Bool.or_eq_false_iff,
+            Bool.and_eq_false_iff, beq_eq_false_iff_ne, List.any_eq_false, Bool.and_eq_true,
+            beq_iff_eq, not_and]
+          exact ⟨Or.inr (by decide), Or.inl (Ne.symm hfresh.2),
+            fun c hc hid => absurd hid (hnone c hc)⟩
+
+theorem transfer_then_old_inactive (s s' : GraphState) (now : Timestamp) (oldCid : ClaimId)
+    (newHolder : String) (newExp : Timestamp) (newCid : ClaimId) (eid : EventId)
+    (h : step s now (.transferClaim oldCid newHolder newExp newCid) = .ok (eid, s'))
+    (t : Timestamp) (c : ClaimRow) (hc : c ∈ s'.activeClaims t) : c.claimId ≠ oldCid := by
+  intro hid
+  have hlive := ((activeClaims_exact s' t c).mp hc).2.2.1
+  unfold step at h
+  dsimp only at h
+  repeat (any_goals (first | contradiction | split at h))
+  all_goals
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨_, rfl⟩
+    simp [GraphState.claimRetired, hid] at hlive
 
 private theorem mem_unclaimedNodes (s : GraphState) (allOf noneOf : List Kind) (t : Timestamp)
     (limit : Nat) (r : NodeRow) :
@@ -1679,6 +1951,14 @@ theorem unclaimedNodes_claimable (s : GraphState) (allOf noneOf : List Kind) (t 
   have ⟨ha, _, hn⟩ := unclaimedNodes_sound s allOf noneOf t limit r hr
   exact acquireClaim_ok_of_unclaimed s t now r.nodeId holder exp cid ht
     (activeNodes_nodeActive s r ha) ((leaseOn_none_iff s r.nodeId t).mp hn) hfresh hexp
+
+theorem unclaimedNodes_claimable_now (s : GraphState) (allOf noneOf : List Kind)
+    (now : Timestamp) (limit : Nat) (r : NodeRow) (holder : String) (exp : Timestamp)
+    (cid : ClaimId) (hr : r ∈ s.unclaimedNodes allOf noneOf now limit)
+    (hfresh : s.claimExists cid = false) (hexp : maxTs s.lastRecordedAt now < exp) :
+    ∃ s', step s now (.acquireClaim r.nodeId holder exp cid) = .ok (s.lastEventId + 1, s') :=
+  unclaimedNodes_claimable s allOf noneOf now now limit r holder exp cid
+    (le_maxTs_right s.lastRecordedAt now) hr hfresh hexp
 
 theorem acquire_then_not_unclaimed (s s' : GraphState) (now : Timestamp) (nid : NodeId)
     (holder : String) (exp : Timestamp) (cid : ClaimId) (eid : EventId)
@@ -2961,33 +3241,119 @@ theorem recordEdge_unretired_neighbours (s s' : GraphState) (now : Timestamp) (x
       · exact ⟨Or.inl rfl, hn⟩
       · exact ⟨Or.inr ⟨hm, hid⟩, hn⟩
 
+theorem step_keeps_lease_reads (s s' : GraphState) (now : Timestamp) (op : WriteOp)
+    (eid : EventId) (h : step s now op = .ok (eid, s')) (hc : s'.claims = s.claims) :
+    (∀ t, s'.activeClaims t = s.activeClaims (maxTs now t)) ∧
+    (∀ n t, s'.leaseOn n t = s.leaseOn n (maxTs now t)) ∧
+    (∀ n t, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n (maxTs now t)) ∧
+    s'.activeClaims s'.lastRecordedAt = s.activeClaims (maxTs s.lastRecordedAt now) := by
+  have hclock := (step_clock s s' now op eid h).2
+  have hact : ∀ t, s'.activeClaims t = s.activeClaims (maxTs now t) :=
+    fun t => activeClaims_same_claims s s' now t hc hclock
+  refine ⟨hact, ?_, ?_, ?_⟩
+  · intro n t
+    simp only [GraphState.leaseOn, hact]
+  · intro n t
+    simp only [GraphState.nodeHasActiveClaim, hact]
+  · rw [hact, hclock, maxTs_eq_right (le_maxTs_right s.lastRecordedAt now)]
+
+theorem step_keeps_lease_reads_at_or_after (s s' : GraphState) (now : Timestamp)
+    (op : WriteOp) (eid : EventId) (h : step s now op = .ok (eid, s'))
+    (hc : s'.claims = s.claims) (t : Timestamp) (ht : now ≤ t) :
+    s'.activeClaims t = s.activeClaims t ∧
+    (∀ n, s'.leaseOn n t = s.leaseOn n t) ∧
+    (∀ n, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n t) := by
+  have ⟨ha, hl, hn, _⟩ := step_keeps_lease_reads s s' now op eid h hc
+  have hmax : maxTs now t = t := maxTs_eq_right ht
+  refine ⟨?_, ?_, ?_⟩
+  · rw [ha t, hmax]
+  · intro n
+    rw [hl n t, hmax]
+  · intro n
+    rw [hn n t, hmax]
+
+theorem step_keeps_lease_reads_of_clock_kept (s s' : GraphState) (now : Timestamp)
+    (op : WriteOp) (eid : EventId) (h : step s now op = .ok (eid, s'))
+    (hc : s'.claims = s.claims) (hnow : now ≤ s.lastRecordedAt) :
+    (∀ t, s'.activeClaims t = s.activeClaims t) ∧
+    (∀ n t, s'.leaseOn n t = s.leaseOn n t) ∧
+    (∀ n t, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n t) := by
+  have ⟨ha, _, _, _⟩ := step_keeps_lease_reads s s' now op eid h hc
+  have hact : ∀ t, s'.activeClaims t = s.activeClaims t := by
+    intro t
+    rw [ha t, activeClaims_clamp s (maxTs now t), ← maxTs_assoc, maxTs_eq_left hnow,
+      ← activeClaims_clamp]
+  refine ⟨hact, ?_, ?_⟩
+  · intro n t
+    simp only [GraphState.leaseOn, hact]
+  · intro n t
+    simp only [GraphState.nodeHasActiveClaim, hact]
+
+theorem step_keeps_unclaimedNodes (s s' : GraphState) (now : Timestamp) (op : WriteOp)
+    (eid : EventId) (h : step s now op = .ok (eid, s')) (hn : s'.nodes = s.nodes)
+    (hc : s'.claims = s.claims) (allOf noneOf : List Kind) (t : Timestamp) (limit : Nat) :
+    s'.unclaimedNodes allOf noneOf t limit =
+      s.unclaimedNodes allOf noneOf (maxTs now t) limit := by
+  have hheld := (step_keeps_lease_reads s s' now op eid h hc).2.2.1
+  have hre : ∀ n, s'.nodeRetired n = s.nodeRetired n := by
+    intro n
+    simp only [GraphState.nodeRetired, hn]
+  have hna : ∀ n, s'.nodeActive n = s.nodeActive n := by
+    intro n
+    simp only [GraphState.nodeActive, GraphState.nodeExists, hre, hn]
+  have han : s'.activeNodes = s.activeNodes := by
+    unfold GraphState.activeNodes
+    rw [hn]
+    exact activeNodes_go_congr s s' hre [] s.nodes
+  have hcar : ∀ n, s'.carries n = s.carries n := by
+    intro n
+    funext k
+    simp only [GraphState.carries, han]
+  have hby : s'.nodeById = s.nodeById := by
+    funext n
+    simp only [GraphState.nodeById, han]
+  simp only [GraphState.unclaimedNodes, GraphState.matchesKinds, hn, hna, hcar, hheld, hby]
+
 theorem recordNode_untouched (s s' : GraphState) (now : Timestamp) (nid : NodeId) (k : Kind)
     (val : Option String) (eid : EventId)
     (h : step s now (.recordNode nid k val) = .ok (eid, s')) :
     s'.vocab = s.vocab ∧ s'.edges = s.edges ∧ s'.claims = s.claims ∧
-    (∀ t, s'.activeClaims t = s.activeClaims t) ∧
-    (∀ n t, s'.leaseOn n t = s.leaseOn n t) ∧
-    (∀ n t, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n t) ∧
+    (∀ t, s'.activeClaims t = s.activeClaims (maxTs now t)) ∧
+    (∀ n t, s'.leaseOn n t = s.leaseOn n (maxTs now t)) ∧
+    (∀ n t, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n (maxTs now t)) ∧
     s'.activeClaims s'.lastRecordedAt = s.activeClaims (maxTs s.lastRecordedAt now) := by
   have ⟨_, _, _, _, hs⟩ := (recordNode_ok_iff s s' now nid k val eid).mp h
-  subst hs
-  exact ⟨rfl, rfl, rfl, fun _ => rfl, fun _ _ => rfl, fun _ _ => rfl, rfl⟩
+  have hc : s'.claims = s.claims := by rw [hs]
+  exact ⟨by rw [hs], by rw [hs], hc, step_keeps_lease_reads s s' now _ eid h hc⟩
 
 theorem recordEdge_untouched (s s' : GraphState) (now : Timestamp) (x : EdgeId)
     (src dst : NodeId) (k : Kind) (eid : EventId)
     (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) :
     s'.vocab = s.vocab ∧ s'.nodes = s.nodes ∧ s'.claims = s.claims ∧
-    (∀ t, s'.activeClaims t = s.activeClaims t) ∧
-    (∀ n t, s'.leaseOn n t = s.leaseOn n t) ∧
-    (∀ n t, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n t) ∧
+    (∀ t, s'.activeClaims t = s.activeClaims (maxTs now t)) ∧
+    (∀ n t, s'.leaseOn n t = s.leaseOn n (maxTs now t)) ∧
+    (∀ n t, s'.nodeHasActiveClaim n t = s.nodeHasActiveClaim n (maxTs now t)) ∧
     s'.activeClaims s'.lastRecordedAt = s.activeClaims (maxTs s.lastRecordedAt now) := by
-  unfold step at h
-  dsimp only at h
-  repeat (any_goals (first | contradiction | split at h))
-  all_goals
-    simp only [Except.ok.injEq, Prod.mk.injEq] at h
-    rcases h with ⟨_, rfl⟩
-    exact ⟨rfl, rfl, rfl, fun _ => rfl, fun _ _ => rfl, fun _ _ => rfl, rfl⟩
+  have hrows : s'.vocab = s.vocab ∧ s'.nodes = s.nodes ∧ s'.claims = s.claims := by
+    have h' := h
+    unfold step at h'
+    dsimp only at h'
+    repeat (any_goals (first | contradiction | split at h'))
+    all_goals
+      simp only [Except.ok.injEq, Prod.mk.injEq] at h'
+      rcases h' with ⟨_, rfl⟩
+      exact ⟨rfl, rfl, rfl⟩
+  exact ⟨hrows.1, hrows.2.1, hrows.2.2,
+    step_keeps_lease_reads s s' now _ eid h hrows.2.2⟩
+
+theorem recordEdge_unclaimedNodes (s s' : GraphState) (now : Timestamp) (x : EdgeId)
+    (src dst : NodeId) (k : Kind) (eid : EventId)
+    (h : step s now (.recordEdge x src dst k) = .ok (eid, s')) (allOf noneOf : List Kind)
+    (t : Timestamp) (limit : Nat) :
+    s'.unclaimedNodes allOf noneOf t limit =
+      s.unclaimedNodes allOf noneOf (maxTs now t) limit :=
+  have hrows := recordEdge_untouched s s' now x src dst k eid h
+  step_keeps_unclaimedNodes s s' now _ eid h hrows.2.1 hrows.2.2.1 allOf noneOf t limit
 
 theorem step_keeps_recordedAt (s s' : GraphState) (now : Timestamp) (op : WriteOp)
     (eid : EventId) (hn : NoDuplicateRows s) (h : step s now op = .ok (eid, s')) (c : Change)
@@ -3010,6 +3376,105 @@ theorem step_keeps_claimHistory (s s' : GraphState) (now : Timestamp) (op : Writ
     step_keeps_recordedAt s s' now op eid hn h (.claim c) (List.mem_filter.mp hm).1
   rw [hrec]
 
+def LeaseIdsUnique (s : GraphState) : Prop :=
+  ∀ c ∈ s.claims, c.kind = kLease → s.claimLease c.claimId = some c
+
+theorem init_leaseIdsUnique (t0 : Timestamp) : LeaseIdsUnique (GraphState.init t0) := by
+  intro c hc
+  simp [GraphState.init] at hc
+
+theorem step_preserves_leaseIdsUnique
+    (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
+    (hu : LeaseIdsUnique s) (hstep : step s now op = .ok (eid, s')) : LeaseIdsUnique s' := by
+  unfold step at hstep
+  cases op with
+
+  | acquireClaim nid holder exp cid =>
+    dsimp only at hstep
+    split at hstep; · contradiction
+    split at hstep; · contradiction
+    split at hstep; · contradiction
+    next hfresh =>
+      split at hstep; · contradiction
+      split at hstep; · contradiction
+      simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+      rcases hstep with ⟨rfl, rfl⟩
+      intro c hc hk
+      unfold GraphState.claimLease
+      rcases List.mem_cons.mp hc with rfl | hcm
+      · exact List.find?_cons_of_pos (by simp [kLease])
+      · have hne : cid ≠ c.claimId := by
+          intro heq
+          apply hfresh
+          simp only [GraphState.claimExists, List.any_eq_true, beq_iff_eq]
+          exact ⟨c, hcm, heq.symm⟩
+        rw [List.find?_cons_of_neg (by simp [hne])]
+        exact hu c hcm hk
+
+  | retireClaim cid =>
+    dsimp only at hstep
+    split at hstep; · contradiction
+    split at hstep; · contradiction
+    simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+    rcases hstep with ⟨rfl, rfl⟩
+    intro c hc hk
+    unfold GraphState.claimLease
+    rcases List.mem_cons.mp hc with rfl | hcm
+    · simp [kRetired, kLease] at hk
+    · rw [List.find?_cons_of_neg (by simp [kRetired, kLease])]
+      exact hu c hcm hk
+
+  | transferClaim oldCid newHolder newExp newCid =>
+    dsimp only at hstep
+    split at hstep; · contradiction
+    split at hstep; · contradiction
+    split at hstep; · contradiction
+    split at hstep; · contradiction
+    split at hstep; · contradiction
+    next hfresh =>
+      split at hstep; · contradiction
+      simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+      rcases hstep with ⟨rfl, rfl⟩
+      intro c hc hk
+      unfold GraphState.claimLease
+      rcases List.mem_cons.mp hc with rfl | hmem
+      · exact List.find?_cons_of_pos (by simp [kLease])
+      · rcases List.mem_cons.mp hmem with rfl | hcm
+        · simp [kRetired, kLease] at hk
+        · have hne : newCid ≠ c.claimId := by
+            intro heq
+            apply hfresh
+            simp only [Bool.or_eq_true, GraphState.claimExists, List.any_eq_true, beq_iff_eq]
+            exact Or.inl ⟨c, hcm, heq.symm⟩
+          rw [List.find?_cons_of_neg (by simp [hne]),
+              List.find?_cons_of_neg (by simp [kRetired, kLease])]
+          exact hu c hcm hk
+
+  | _ =>
+    dsimp only at hstep
+    repeat (any_goals (first | contradiction | split at hstep))
+    all_goals
+      simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+      rcases hstep with ⟨rfl, rfl⟩
+      exact hu
+
+theorem activeClaims_iff_transfer_ok (s : GraphState) (hu : LeaseIdsUnique s)
+    (now : Timestamp) (c : ClaimRow) (newHolder : String) (newExp : Timestamp)
+    (newCid : ClaimId) (hrow : c ∈ s.claims) (hkind : c.kind = kLease)
+    (hnode : s.nodeRetired c.nodeId = false) (hfresh : s.claimExists newCid = false)
+    (hexp : maxTs s.lastRecordedAt now < newExp) :
+    c ∈ s.activeClaims now ↔
+      ∃ s', step s now (.transferClaim c.claimId newHolder newExp newCid) =
+        .ok (s.lastEventId + 1, s') := by
+  rw [← transferClaim_ok_iff_active s now c.claimId newHolder newExp newCid hfresh hexp]
+  have hlease := hu c hrow hkind
+  constructor
+  · intro hact
+    exact ⟨c, hlease, hact, hnode⟩
+  · intro ⟨c', hlease', hact, _⟩
+    rw [hlease] at hlease'
+    exact Option.some.inj hlease' ▸ hact
+
 inductive Reachable : GraphState → Prop where
   | init (t0 : Timestamp) : Reachable (GraphState.init t0)
   | step (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
@@ -3024,6 +3489,51 @@ theorem reachable_latestRows (s : GraphState) (h : Reachable s) : LatestRows s :
   induction h with
   | init t0 => exact init_latestRows t0
   | step s s' now op eid _ hstep ih => exact step_preserves_latestRows s s' now op eid ih hstep
+
+theorem reachable_leaseIdsUnique (s : GraphState) (h : Reachable s) : LeaseIdsUnique s := by
+  induction h with
+  | init t0 => exact init_leaseIdsUnique t0
+  | step s s' now op eid _ hstep ih =>
+    exact step_preserves_leaseIdsUnique s s' now op eid ih hstep
+
+theorem reachable_one_lease_per_node (s : GraphState) (h : Reachable s) (now : Timestamp)
+    (c1 c2 : ClaimRow) (h1 : c1 ∈ s.activeClaims now) (h2 : c2 ∈ s.activeClaims now)
+    (hnode : c1.nodeId = c2.nodeId) : c1 = c2 :=
+  active_lease_unique_per_node s (reachable_latestRows s h).activeLease now c1 c2 h1 h2 hnode
+
+theorem reachable_leaseOn_iff_active (s : GraphState) (h : Reachable s) (now : Timestamp)
+    (c : ClaimRow) : s.leaseOn c.nodeId now = some c ↔ c ∈ s.activeClaims now :=
+  ⟨fun hl => (leaseOn_some s c.nodeId now c hl).1,
+   leaseOn_is_the_active_lease s (reachable_latestRows s h).activeLease now c⟩
+
+theorem reachable_activeClaims_iff_transfer_ok (s : GraphState) (h : Reachable s)
+    (now : Timestamp) (c : ClaimRow) (newHolder : String) (newExp : Timestamp)
+    (newCid : ClaimId) (hrow : c ∈ s.claims) (hkind : c.kind = kLease)
+    (hnode : s.nodeRetired c.nodeId = false) (hfresh : s.claimExists newCid = false)
+    (hexp : maxTs s.lastRecordedAt now < newExp) :
+    c ∈ s.activeClaims now ↔
+      ∃ s', step s now (.transferClaim c.claimId newHolder newExp newCid) =
+        .ok (s.lastEventId + 1, s') :=
+  activeClaims_iff_transfer_ok s (reachable_leaseIdsUnique s h) now c newHolder newExp newCid
+    hrow hkind hnode hfresh hexp
+
+theorem reachable_transfer_ok_iff (s : GraphState) (h : Reachable s) (now : Timestamp)
+    (oldCid : ClaimId) (newHolder : String) (newExp : Timestamp) (newCid : ClaimId)
+    (hfresh : s.claimExists newCid = false) (hexp : maxTs s.lastRecordedAt now < newExp) :
+    (∃ c, c ∈ s.activeClaims now ∧ c.claimId = oldCid ∧ s.nodeRetired c.nodeId = false) ↔
+      ∃ s', step s now (.transferClaim oldCid newHolder newExp newCid) =
+        .ok (s.lastEventId + 1, s') := by
+  rw [← transferClaim_ok_iff_active s now oldCid newHolder newExp newCid hfresh hexp]
+  constructor
+  · intro ⟨c, hact, hid, hnode⟩
+    have ha := (activeClaims_exact s now c).mp hact
+    have hlease := reachable_leaseIdsUnique s h c ha.1 ha.2.1
+    rw [hid] at hlease
+    exact ⟨c, hlease, hact, hnode⟩
+  · intro ⟨c, hlease, hact, hnode⟩
+    have ⟨_, hpred⟩ := find?_eq_some_mem_and_pred hlease
+    simp only [Bool.and_eq_true, beq_iff_eq] at hpred
+    exact ⟨c, hact, hpred.1, hnode⟩
 
 theorem reachable_eventsMatchRows (s : GraphState) (h : Reachable s) : EventsMatchRows s := by
   induction h with
