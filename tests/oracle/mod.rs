@@ -292,6 +292,13 @@ impl GraphState {
             .any(|e| e.edge_id == eid && e.kind == K_RETIRED)
     }
 
+    pub fn edge_endpoints_mismatch(&self, eid: &str, src: &str, dst: &str) -> bool {
+        match self.edge_endpoints(eid) {
+            Some((esrc, edst)) => esrc != src || edst != dst,
+            None => false,
+        }
+    }
+
     pub fn edge_endpoints(&self, eid: &str) -> Option<(NodeId, NodeId)> {
         self.edges
             .iter()
@@ -336,6 +343,7 @@ impl GraphState {
             .filter(|c| {
                 c.kind == K_LEASE
                     && !self.claim_retired(&c.claim_id)
+                    && !self.node_retired(&c.node_id)
                     && max_ts(self.last_recorded_at(), now) < c.expires_at
             })
             .cloned()
@@ -632,21 +640,15 @@ pub fn step(
                     "INVARIANT: edge endpoint node is retired".into(),
                 ));
             }
-            if k == K_RETIRED {
-                match s.edge_endpoints(&eid) {
-                    None => {
-                        return Err(StoreError::NotFound(
-                            "NOT_FOUND: cannot retire unknown edge".into(),
-                        ));
-                    }
-                    Some((esrc, edst)) => {
-                        if esrc != src || edst != dst {
-                            return Err(StoreError::InvariantViolation(
-                                "INVARIANT: edge retirement endpoints mismatch".into(),
-                            ));
-                        }
-                    }
-                }
+            if s.edge_endpoints_mismatch(&eid, &src, &dst) {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: edge endpoints are immutable".into(),
+                ));
+            }
+            if k == K_RETIRED && !s.edge_exists(&eid) {
+                return Err(StoreError::NotFound(
+                    "NOT_FOUND: cannot retire unknown edge".into(),
+                ));
             }
             let row = EdgeRow {
                 event_id: ev.event_id,
@@ -1076,14 +1078,20 @@ mod tests {
             vec![("b", "retired"), ("a", "retired")]
         );
         ok(&mut s, T0, edge("e1", "a", "b", "retired"));
-        ok(&mut s, T0, edge("e1", "b", "a", "retired"));
+        match err(&s, T0, edge("e1", "b", "a", "retired")) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("endpoints are immutable"));
+            }
+            e => panic!("{e:?}"),
+        }
+        ok(&mut s, T0, edge("e1", "a", "b", "retired"));
         assert!(!s.edge_retired("e1"));
         assert_eq!(
             s.edge_by_id("e1").map(|e| (e.src_node_id, e.kind)),
-            Some(("b".into(), "retired".into()))
+            Some(("a".into(), "retired".into()))
         );
-        ok(&mut s, T0, edge("e1", "b", "a", K_LINK));
-        ok(&mut s, T0, edge("e1", "b", "a", K_RETIRED));
+        ok(&mut s, T0, edge("e1", "a", "b", K_LINK));
+        ok(&mut s, T0, edge("e1", "a", "b", K_RETIRED));
         assert!(s.edge_retired("e1"));
         assert!(s.active_edges().is_empty());
         ok(&mut s, T0, node("a", K_LINK, None));
@@ -1105,6 +1113,9 @@ mod tests {
         assert_eq!(s.active_claims(T0).len(), 1);
         ok(&mut s, T0, node("n1", "retired", None));
         assert_eq!(s.active_claims(T0).len(), 1);
+        ok(&mut s, T0, node("n1", K_RETIRED, None));
+        assert!(s.active_claims(T0).is_empty());
+        assert_eq!(s.lease_on("n1", T0), None);
         ok(
             &mut s,
             T0,
@@ -1115,7 +1126,7 @@ mod tests {
         assert_eq!(s.claims[0].kind, "flygraph:retired");
         assert!(s.claim_retired("c1"));
         assert!(s.active_claims(T0).is_empty());
-        assert!(s.node_active("n1"));
+        assert!(!s.node_active("n1"));
     }
 
     #[test]
@@ -1258,14 +1269,19 @@ mod tests {
         ok(&mut s, T0, node("b", K_NODE, None));
         ok(&mut s, T0, node("c", K_NODE, None));
         ok(&mut s, T0, edge("e1", "a", "b", K_LINK));
-        ok(&mut s, T0, edge("e1", "a", "c", K_LINK));
-        match err(&s, T0, edge("e1", "a", "b", K_RETIRED)) {
+        match err(&s, T0, edge("e1", "a", "c", K_LINK)) {
             StoreError::InvariantViolation(m) => {
-                assert!(m.contains("endpoints mismatch"));
+                assert!(m.contains("endpoints are immutable"));
             }
             e => panic!("{e:?}"),
         }
-        ok(&mut s, T0, edge("e1", "a", "c", K_RETIRED));
+        match err(&s, T0, edge("e1", "a", "c", K_RETIRED)) {
+            StoreError::InvariantViolation(m) => {
+                assert!(m.contains("endpoints are immutable"));
+            }
+            e => panic!("{e:?}"),
+        }
+        ok(&mut s, T0, edge("e1", "a", "b", K_RETIRED));
         assert!(s.edge_retired("e1"));
         assert!(s.active_edges().is_empty());
         match err(&s, T0, edge("e1", "a", "c", K_LINK)) {

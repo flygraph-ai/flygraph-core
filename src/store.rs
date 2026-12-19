@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::Path;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::{ToSql, Type};
 use rusqlite::{Connection, ErrorCode, Row, TransactionBehavior};
@@ -9,10 +9,10 @@ pub use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x464C_5947;
-const USER_VERSION: i64 = 6;
+const USER_VERSION: i64 = 7;
 const STATEMENT_CACHE: usize = 64;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
-const WAL_ATTEMPTS: u32 = 500;
+const WAL_DEADLINE: Duration = Duration::from_secs(5);
 const WAL_RETRY_PAUSE: Duration = Duration::from_millis(10);
 const REQUIRED_OBJECTS: i64 = 35;
 
@@ -107,15 +107,19 @@ const SELECT_CLAIM_HISTORY: &str = "SELECT c.event_id, c.claim_id, c.node_id, c.
 
 const SELECT_EVENTS_AFTER: &str = "WITH page AS (SELECT event_id, recorded_at FROM events \
      WHERE event_id > ?1 ORDER BY event_id ASC LIMIT ?2) \
-     SELECT p.event_id, p.recorded_at, 'vocabulary', r.kind, r.action, NULL, NULL, r.version \
+     SELECT * FROM (\
+     SELECT p.event_id AS event_id, p.recorded_at AS recorded_at, 'vocabulary' AS source, \
+     r.kind AS kind, r.action AS detail, NULL AS extra, NULL AS more, r.version AS version \
      FROM page p JOIN vocabulary r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'nodes', r.kind, r.node_id, r.value, NULL, NULL \
      FROM page p JOIN nodes r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'edges', r.kind, r.edge_id, r.src_node_id, r.dst_node_id, NULL \
      FROM page p JOIN edges r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'claims', r.kind, r.claim_id, r.node_id, r.holder, r.expires_at \
-     FROM page p JOIN claims r ON r.event_id = p.event_id \
-     ORDER BY 1 ASC, 4 DESC, 5 DESC";
+     FROM page p JOIN claims r ON r.event_id = p.event_id) \
+     ORDER BY event_id ASC, \
+     CASE kind WHEN 'flygraph:retired' THEN 0 WHEN 'flygraph:lease' THEN 1 ELSE 2 END ASC, \
+     kind ASC, detail ASC";
 
 const SELECT_NODES_BY_KINDS: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
      FROM nodes GROUP BY node_id HAVING SUM(kind = 'flygraph:retired') = 0 \
@@ -147,7 +151,14 @@ const SELECT_UNCLAIMED_NODES: &str = "WITH matched AS (SELECT node_id, MIN(event
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventId(pub i64);
 
+impl fmt::Display for EventId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StoreError {
     InvariantViolation(String),
     ClaimConflict(String),
@@ -210,6 +221,7 @@ pub struct KindRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Change {
     Kind(KindRow),
     Node(NodeRow),
@@ -475,14 +487,13 @@ impl GraphStore {
 }
 
 fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
-    let mut attempts = 0;
+    let deadline = Instant::now() + WAL_DEADLINE;
     loop {
         match conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)) {
             Err(error)
-                if attempts < WAL_ATTEMPTS
+                if Instant::now() < deadline
                     && error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
             {
-                attempts += 1;
                 sleep(WAL_RETRY_PAUSE);
             }
             result => return result,

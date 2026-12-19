@@ -559,7 +559,7 @@ fn store_file_is_stamped_and_in_wal_mode() {
         .expect("journal_mode");
     assert_eq!(mode, "wal");
     assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-    assert_eq!(scalar(&conn, "PRAGMA user_version"), 6);
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 7);
 }
 
 #[test]
@@ -571,11 +571,11 @@ fn open_rejects_files_it_did_not_stamp() {
         .expect("foreign schema");
     let past = dir.0.join("past.db");
     raw(&past)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 5")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 6")
         .expect("past stamp");
     let future = dir.0.join("future.db");
     raw(&future)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 7")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 8")
         .expect("future stamp");
     let junk = dir.0.join("junk.db");
     std::fs::write(&junk, [0x5A_u8; 4096]).expect("junk file");
@@ -597,7 +597,7 @@ fn open_rejects_files_it_did_not_stamp() {
 #[test]
 fn open_refuses_a_store_of_another_format_and_leaves_it_alone() {
     let dir = TempDir::new();
-    for user_version in [5, 7] {
+    for user_version in [6, 8] {
         let path = dir.0.join(format!("format-{user_version}.db"));
         populate(&path);
         let stamp = format!("PRAGMA user_version = {user_version}");
@@ -665,7 +665,7 @@ fn concurrent_first_opens_create_one_store() {
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 1);
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM vocabulary"), 2);
         assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-        assert_eq!(scalar(&conn, "PRAGMA user_version"), 6);
+        assert_eq!(scalar(&conn, "PRAGMA user_version"), 7);
     }
 }
 
@@ -755,10 +755,10 @@ fn schema_names(conn: &Connection) -> Vec<String> {
     rows.map(|row| row.expect("name")).collect()
 }
 
-fn stamp_format_six(path: &Path) {
+fn stamp_format_seven(path: &Path) {
     raw(path)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 6")
-        .expect("stamp format 6");
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 7")
+        .expect("stamp format 7");
 }
 
 fn refused_intact(path: &Path) -> StoreError {
@@ -785,10 +785,10 @@ fn refused_intact(path: &Path) -> StoreError {
 }
 
 #[test]
-fn open_refuses_a_format_six_stamp_with_no_schema_objects() {
+fn open_refuses_a_format_seven_stamp_with_no_schema_objects() {
     let dir = TempDir::new();
     let path = dir.db();
-    stamp_format_six(&path);
+    stamp_format_seven(&path);
     assert_eq!(scalar(&raw(&path), "SELECT COUNT(*) FROM sqlite_schema"), 0);
     let error = refused_intact(&path);
     assert!(
@@ -799,7 +799,7 @@ fn open_refuses_a_format_six_stamp_with_no_schema_objects() {
 }
 
 #[test]
-fn open_refuses_a_format_six_store_missing_a_table() {
+fn open_refuses_a_format_seven_store_missing_a_table() {
     let dir = TempDir::new();
     populate(&dir.db());
     let conn = raw(&dir.db());
@@ -820,7 +820,7 @@ fn open_refuses_a_format_six_store_missing_a_table() {
 }
 
 #[test]
-fn open_refuses_a_format_six_store_with_dropped_triggers() {
+fn open_refuses_a_format_seven_store_with_dropped_triggers() {
     let dir = TempDir::new();
     populate(&dir.db());
     raw(&dir.db())
@@ -837,7 +837,7 @@ fn open_refuses_a_format_six_store_with_dropped_triggers() {
 }
 
 #[test]
-fn open_accepts_a_complete_format_six_store() {
+fn open_accepts_a_complete_format_seven_store() {
     let dir = TempDir::new();
     populate(&dir.db());
     let names = schema_names(&raw(&dir.db()));
@@ -1129,7 +1129,11 @@ fn edges_guard_covers_each_enforced_branch() {
     );
     assert_eq!(
         aborted(&tx, &insert(event_id, "e", "b", "a", "flygraph:retired")),
-        "INVARIANT: edge retirement endpoints mismatch"
+        "INVARIANT: edge endpoints are immutable"
+    );
+    assert_eq!(
+        aborted(&tx, &insert(event_id, "e", "b", "a", "link")),
+        "INVARIANT: edge endpoints are immutable"
     );
 }
 
@@ -1163,6 +1167,32 @@ fn claims_retire_guard_covers_each_enforced_branch() {
     assert_eq!(
         aborted(&tx, &tombstone(event_id, &live)),
         "INVARIANT: claim already retired"
+    );
+}
+
+#[test]
+fn claims_retire_guard_rejects_a_node_id_mismatch() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let conn = raw(&dir.db());
+    let live: String = conn
+        .query_row(
+            "SELECT claim_id FROM claims WHERE kind = 'flygraph:lease'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("claim");
+    let tx = conn.unchecked_transaction().expect("begin");
+    let event_id = insert_event(&tx);
+    assert_eq!(
+        aborted(
+            &tx,
+            &format!(
+                "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+                 VALUES ({event_id}, '{live}', 'b', 'alice', 'flygraph:retired', 500)"
+            )
+        ),
+        "INVARIANT: claim retirement node_id mismatch"
     );
 }
 
@@ -1549,4 +1579,31 @@ fn retiring_an_unknown_node_is_refused() {
     store
         .retire_claim(6, expired)
         .expect("retire expired lease");
+}
+
+#[test]
+fn retiring_a_node_hides_its_lease_from_active_reads() {
+    let mut store = GraphStore::open_in_memory().expect("open");
+    store.add_kind(1, "node").expect("kind");
+    store.record_node(1, "a", "node", None).expect("node");
+    let claim = Uuid::new_v4();
+    store
+        .acquire_claim(1, "a", "alice", 100, claim)
+        .expect("claim");
+    assert_eq!(store.active_claims(1).expect("claims").len(), 1);
+    assert_eq!(
+        store
+            .active_lease("a", 1)
+            .expect("lease")
+            .map(|row| row.claim_id),
+        Some(claim)
+    );
+    store
+        .record_node(2, "a", "flygraph:retired", None)
+        .expect("retire");
+    assert!(store.active_claims(2).expect("claims").is_empty());
+    assert_eq!(store.active_lease("a", 2).expect("lease"), None);
+    store
+        .retire_claim(3, claim)
+        .expect("retire lease on a retired node");
 }

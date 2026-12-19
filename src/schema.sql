@@ -74,6 +74,7 @@ CREATE VIEW unretired_leases AS
 SELECT c.event_id, c.claim_id, c.node_id, c.holder, c.kind, c.expires_at FROM claims c
  WHERE c.kind = 'flygraph:lease'
    AND NOT EXISTS (SELECT 1 FROM claims WHERE claim_id = c.claim_id AND kind = 'flygraph:retired')
+   AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = c.node_id AND kind = 'flygraph:retired')
  ORDER BY c.event_id DESC, c.claim_id ASC;
 
 CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'INVARIANT: events is append-only'); END;
@@ -130,11 +131,12 @@ CREATE TRIGGER edges_guard BEFORE INSERT ON edges BEGIN
    WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.src_node_id) OR NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.dst_node_id);
   SELECT RAISE(ABORT, 'INVARIANT: edge endpoint node is retired')
    WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.src_node_id AND kind = 'flygraph:retired') OR EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.dst_node_id AND kind = 'flygraph:retired');
+  SELECT RAISE(ABORT, 'INVARIANT: edge endpoints are immutable')
+   WHERE EXISTS (SELECT 1 FROM edges WHERE edge_id = NEW.edge_id)
+     AND (NEW.src_node_id, NEW.dst_node_id)
+         <> (SELECT src_node_id, dst_node_id FROM edges WHERE edge_id = NEW.edge_id ORDER BY event_id DESC LIMIT 1);
   SELECT RAISE(ABORT, 'NOT_FOUND: cannot retire unknown edge')
    WHERE NEW.kind = 'flygraph:retired' AND NOT EXISTS (SELECT 1 FROM edges WHERE edge_id = NEW.edge_id);
-  SELECT RAISE(ABORT, 'INVARIANT: edge retirement endpoints mismatch')
-   WHERE NEW.kind = 'flygraph:retired' AND (NEW.src_node_id, NEW.dst_node_id)
-         <> (SELECT src_node_id, dst_node_id FROM edges WHERE edge_id = NEW.edge_id ORDER BY event_id DESC LIMIT 1);
 END;
 
 CREATE TRIGGER claims_lease_guard BEFORE INSERT ON claims
@@ -170,7 +172,8 @@ END;
 CREATE TRIGGER claims_retire_guard BEFORE INSERT ON claims WHEN NEW.kind = 'flygraph:retired' BEGIN
   SELECT RAISE(ABORT, 'NOT_FOUND: unknown claim_id') WHERE NOT EXISTS (SELECT 1 FROM claims WHERE claim_id = NEW.claim_id AND kind = 'flygraph:lease');
   SELECT RAISE(ABORT, 'INVARIANT: claim already retired') WHERE EXISTS (SELECT 1 FROM claims WHERE claim_id = NEW.claim_id AND kind = 'flygraph:retired');
+  SELECT RAISE(ABORT, 'INVARIANT: claim retirement node_id mismatch') WHERE NEW.node_id <> (SELECT node_id FROM claims WHERE claim_id = NEW.claim_id AND kind = 'flygraph:lease');
 END;
 
 PRAGMA application_id = 0x464C5947;
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
