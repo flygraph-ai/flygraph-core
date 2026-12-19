@@ -243,16 +243,24 @@ pub struct GraphStore {
 
 impl GraphStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::init(Connection::open(path).map_err(fail)?)
+        let path = path.as_ref();
+        refuse_short_header(path)?;
+        let allow_create = !existing_nonempty(path);
+        Self::init(Connection::open(path).map_err(fail)?, allow_create)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        Self::init(Connection::open_in_memory().map_err(fail)?)
+        Self::init(Connection::open_in_memory().map_err(fail)?, true)
     }
 
-    fn init(mut conn: Connection) -> Result<Self, StoreError> {
+    fn init(mut conn: Connection, allow_create: bool) -> Result<Self, StoreError> {
         conn.busy_timeout(BUSY_TIMEOUT).map_err(fail)?;
         let fresh = needs_schema(&conn)?;
+        if fresh && !allow_create {
+            return Err(StoreError::Storage(
+                "STORAGE: refusing to initialize a non-empty database file".into(),
+            ));
+        }
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(fail)?;
         conn.pragma_update(None, "synchronous", "FULL")
@@ -486,6 +494,25 @@ impl GraphStore {
     }
 }
 
+fn existing_nonempty(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+}
+
+fn refuse_short_header(path: &Path) -> Result<(), StoreError> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    let len = meta.len();
+    if meta.is_file() && len > 0 && len < 100 {
+        return Err(StoreError::Storage(format!(
+            "STORAGE: database file is truncated: {len} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
     let deadline = Instant::now() + WAL_DEADLINE;
     loop {
@@ -699,12 +726,26 @@ mod live_pragmas {
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_db() -> std::path::PathBuf {
-        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("flygraph-s2a-pragma-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir.join("graph.db")
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("flygraph-s2a-pragma-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            TempDir(dir)
+        }
+
+        fn db(&self) -> std::path::PathBuf {
+            self.0.join("graph.db")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn pragma_i64(conn: &Connection, name: &str) -> i64 {
@@ -714,7 +755,8 @@ mod live_pragmas {
 
     #[test]
     fn live_connection_pragmas_match_wal_full_and_busy_timeout() {
-        let path = temp_db();
+        let dir = TempDir::new();
+        let path = dir.db();
         let store = GraphStore::open(&path).expect("open");
         let mode: String = store
             .conn
@@ -724,7 +766,5 @@ mod live_pragmas {
         assert_eq!(pragma_i64(&store.conn, "foreign_keys"), 1);
         assert_eq!(pragma_i64(&store.conn, "synchronous"), 2);
         assert_eq!(pragma_i64(&store.conn, "busy_timeout"), 5000);
-        drop(store);
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 }

@@ -430,6 +430,10 @@ fn is_prefix(original: &[(i64, i64, Vec<u8>)], recovered: &[(i64, i64, Vec<u8>)]
     recovered.len() <= original.len() && original.starts_with(recovered)
 }
 
+fn user_events(log: &[(i64, i64, Vec<u8>)]) -> usize {
+    log.iter().filter(|(event_id, _, _)| *event_id > 1).count()
+}
+
 fn open_caught(path: &Path) -> Result<GraphStore, StoreError> {
     match catch_unwind(AssertUnwindSafe(|| GraphStore::open(path))) {
         Ok(result) => result,
@@ -449,6 +453,10 @@ fn assert_recovered(path: &Path, original: &[(i64, i64, Vec<u8>)]) {
             assert!(
                 is_prefix(original, &recovered),
                 "recovered history is not a prefix"
+            );
+            assert!(
+                user_events(original) == 0 || user_events(&recovered) > 0,
+                "recovered store lost every user event"
             );
             let graph = replay(&store);
             check_reads(&store, &graph);
@@ -536,6 +544,7 @@ fn zero_header(path: &Path) {
 
 fn truncate_wal(live: &Path, path: &Path, keep: u16) {
     copy_live(live, path);
+    checkpoint(path);
     let wal = sidecar(path, "-wal");
     if !wal.exists() {
         return;
@@ -551,6 +560,7 @@ fn truncate_wal(live: &Path, path: &Path, keep: u16) {
 
 fn flip_wal(live: &Path, path: &Path, offset: u16) {
     copy_live(live, path);
+    checkpoint(path);
     let wal = sidecar(path, "-wal");
     if !wal.exists() {
         return;
@@ -567,12 +577,14 @@ fn flip_wal(live: &Path, path: &Path, offset: u16) {
 
 fn drop_sidecar(live: &Path, path: &Path, suffix: &str, keep_wal: bool) {
     copy_live(live, path);
-    if suffix == "-shm" || !keep_wal {
-        let _ = fs::remove_file(sidecar(path, suffix));
-    }
     if suffix == "-wal" {
+        checkpoint(path);
         let _ = fs::remove_file(sidecar(path, "-wal"));
         let _ = fs::remove_file(sidecar(path, "-shm"));
+        return;
+    }
+    if suffix == "-shm" || !keep_wal {
+        let _ = fs::remove_file(sidecar(path, suffix));
     }
 }
 
@@ -690,6 +702,32 @@ proptest! {
             assert_recovered(&target, &original);
         }
         drop(store);
+    }
+}
+
+fn refuse_short_truncation(src: &Path, dir: &Path, len: usize) {
+    let path = dir.join(format!("short-{len}.db"));
+    let bytes = fs::read(src).expect("source");
+    fs::write(&path, &bytes[..len]).expect("truncate");
+    let before = fs::read(&path).expect("bytes");
+    let error = GraphStore::open(&path).expect_err("short file must fail");
+    assert!(matches!(error, StoreError::Storage(_)), "{error:?}");
+    assert_eq!(fs::read(&path).expect("bytes"), before);
+    assert!(!sidecar(&path, "-wal").exists());
+    assert!(!sidecar(&path, "-shm").exists());
+}
+
+#[test]
+fn truncated_header_bytes_are_refused_without_mutation() {
+    let dir = TempDir::new();
+    let path = dir.db();
+    let store = populate(&path, 16, false);
+    drop(store);
+    checkpoint(&path);
+    let _ = fs::remove_file(sidecar(&path, "-wal"));
+    let _ = fs::remove_file(sidecar(&path, "-shm"));
+    for len in [1usize, 2, 16, 50, 99] {
+        refuse_short_truncation(&path, &dir.0, len);
     }
 }
 

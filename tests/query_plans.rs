@@ -151,19 +151,23 @@ fn assert_no_table_scan(plan: &str) {
     }
 }
 
+fn scan_ident(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix("SCAN ")?;
+    rest.split_whitespace().next()
+}
+
 fn assert_keyed(plan: &str) {
     assert!(
         plan.contains("SEARCH") || plan.contains("PRIMARY KEY"),
         "keyed read missing SEARCH/PRIMARY KEY:\n{plan}"
     );
-    for table in ["nodes", "edges", "claims", "vocabulary"] {
-        let needle = format!("SCAN {table}");
-        assert!(
-            !plan
-                .lines()
-                .any(|line| line == needle || line.starts_with(&format!("{needle} "))),
-            "unexpected {needle} in\n{plan}"
-        );
+    for line in plan.lines() {
+        if let Some(ident) = scan_ident(line) {
+            assert!(
+                ident == "events" || ident == "event_clock",
+                "unexpected SCAN {ident} in\n{plan}"
+            );
+        }
     }
 }
 
