@@ -48,9 +48,15 @@ jobs:
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+          HAS_BOOTSTRAP: ${{ steps.token_check.outputs.has_bootstrap }}
         run: |
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
             printf 'missing CARGO_REGISTRY_TOKEN\n' >&2
             exit 1
           fi
-          cargo publish --locked
+          if ! cargo publish --locked; then
+            if [ "$HAS_BOOTSTRAP" = "true" ]; then
+              printf '%s\n' '::error::cargo publish failed while using the bootstrap CARGO_REGISTRY_TOKEN. This 30-day token created 2026-12-19 may be expired. Generate a new crates.io API token, or delete the CARGO_REGISTRY_TOKEN secret to switch to Trusted Publishing.' >&2
+            fi
+            exit 1
+          fi
