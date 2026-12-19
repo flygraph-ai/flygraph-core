@@ -865,6 +865,11 @@ fn sample_read(mut rows: impl FnMut() -> usize) -> (Vec<u32>, usize) {
 fn measure_reads(env: &Env, out: &mut Out) {
     let path = materialize_reads(env);
     let store = GraphStore::open(&path).unwrap();
+    let variant = if env.cfg == Cfg::Mem {
+        "memory history copied to a wal file"
+    } else {
+        ""
+    };
     let now = store.last_recorded_at().unwrap();
     let node = nid(0);
     let edge = eid(0);
@@ -965,7 +970,7 @@ fn measure_reads(env: &Env, out: &mut Out) {
                 rows.len()
             }
         });
-        out.lat("read", name, "", &mut v, Some(rows));
+        out.lat("read", name, variant, &mut v, Some(rows));
     }
     if env.cfg == Cfg::Mem {
         rm(&path);

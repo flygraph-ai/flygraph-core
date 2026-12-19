@@ -38,14 +38,8 @@ jobs:
           elan toolchain install "$toolchain"
           elan default "$toolchain"
           lean --version
-          case "$toolchain" in
-            leanprover/lean4:v4.37.1) ;;
-            *)
-              printf 'unexpected lean-toolchain %s\n' "$toolchain" >&2
-              exit 1
-              ;;
-          esac
-          lean --version | grep -F "version 4.37.1"
+          version=${toolchain##*:v}
+          lean --version | grep -F "version $version"
       - name: cargo check --locked
         run: cargo check --locked
       - name: cargo fmt --check
@@ -53,13 +47,13 @@ jobs:
       - name: cargo clippy
         run: |
           if [ "${{ matrix.rust }}" = "stable" ]; then
-            cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+            cargo clippy --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
           else
             cargo clippy --all-targets -- -D warnings -W clippy::cognitive_complexity
             cargo clippy --locked -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
           fi
       - name: cargo test
-        run: cargo test
+        run: cargo test --locked
       - name: lean model
         run: |
           silent() {
@@ -78,17 +72,9 @@ jobs:
         run: |
           cargo check --locked --manifest-path fuzzer/Cargo.toml
           cargo fmt --check --manifest-path fuzzer/Cargo.toml
-          if [ "${{ matrix.rust }}" = "stable" ]; then
-            cargo clippy --all-targets --manifest-path fuzzer/Cargo.toml -- -D warnings -A clippy::too_many_arguments -A clippy::manual_clear
-          else
-            cargo clippy --all-targets --manifest-path fuzzer/Cargo.toml -- -D warnings -A clippy::too_many_arguments
-          fi
+          cargo clippy --locked --all-targets --manifest-path fuzzer/Cargo.toml -- -D warnings
       - name: benches checks
         run: |
           cargo check --locked --manifest-path benches/Cargo.toml
           cargo fmt --check --manifest-path benches/Cargo.toml
-          if [ "${{ matrix.rust }}" = "stable" ]; then
-            cargo clippy --all-targets --manifest-path benches/Cargo.toml -- -D warnings -A clippy::ptr_arg -A clippy::manual_is_multiple_of
-          else
-            cargo clippy --all-targets --manifest-path benches/Cargo.toml -- -D warnings -A clippy::ptr_arg
-          fi
+          cargo clippy --locked --all-targets --manifest-path benches/Cargo.toml -- -D warnings

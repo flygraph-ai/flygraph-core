@@ -1224,12 +1224,10 @@ fn transfer_of_an_expired_lease_is_rejected() {
 }
 
 #[test]
-fn graphstore_open_enables_foreign_keys() {
+fn schema_enforces_foreign_key_constraints() {
     let dir = TempDir::new();
-    let store = GraphStore::open(dir.db()).expect("open");
-    assert_eq!(store.vocabulary().expect("vocabulary").version, 1);
-    let conn = Connection::open(dir.db()).expect("raw");
-    conn.pragma_update(None, "foreign_keys", "ON").expect("fk");
+    populate(&dir.db());
+    let conn = raw(&dir.db());
     assert_eq!(scalar(&conn, "PRAGMA foreign_keys"), 1);
     assert_eq!(
         scalar(
@@ -1238,9 +1236,21 @@ fn graphstore_open_enables_foreign_keys() {
         ),
         2
     );
-    let orphan = "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (99, 'z', 'flygraph:retired', NULL)";
-    assert!(conn.execute_batch(orphan).is_err());
-    drop(store);
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT COUNT(*) FROM pragma_foreign_key_list('vocabulary')"
+        ),
+        1
+    );
+    let missing_event =
+        "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (99, 'z', 'node', NULL)";
+    match conn.execute_batch(missing_event) {
+        Err(rusqlite::Error::SqliteFailure(_, Some(message))) => {
+            assert_eq!(message, "FOREIGN KEY constraint failed");
+        }
+        other => panic!("expected FOREIGN KEY constraint failed, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1281,9 +1291,16 @@ fn concurrent_transfers_and_retirements_are_serialized() {
     let wins = results.iter().filter(|result| result.is_ok()).count();
     assert_eq!(wins, 1, "one writer retires or transfers the live claim");
     let store = GraphStore::open(&path).expect("re-open");
-    assert!(store.active_lease("n", 2).expect("lease").is_none() || wins == 1);
     let history = store.claim_history("n").expect("history");
-    assert!(history.len() >= 2);
+    match store.active_lease("n", 2).expect("lease") {
+        Some(lease) => {
+            assert_eq!(lease.holder, "bob");
+            assert_eq!(history.len(), 3);
+        }
+        None => {
+            assert_eq!(history.len(), 2);
+        }
+    }
 }
 
 #[test]

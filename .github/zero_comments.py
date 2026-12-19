@@ -11,6 +11,7 @@ SCAN_SUFFIXES = (
     ".yml",
     ".yaml",
     ".sh",
+    ".py",
 )
 SCAN_NAMES = {".gitignore"}
 LOCK_HEADER = (
@@ -280,32 +281,110 @@ def toml_comments(path, text):
     return hits
 
 
+def yaml_block_header(line):
+    body = line.rstrip()
+    if "#" in body:
+        cut = body.find(" #")
+        if cut >= 0:
+            body = body[:cut].rstrip()
+    for marker in ("|", ">", "|-", "|+", ">-", ">+"):
+        if body.endswith(marker):
+            return True
+    return False
+
+
 def yaml_comments(path, text):
+    hits = []
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    block_indent = None
+    for line in lines:
+        raw = line[:-1] if line.endswith("\n") else line
+        indent = len(raw) - len(raw.lstrip(" "))
+        if block_indent is not None:
+            if raw.strip() == "" or indent > block_indent:
+                offset += len(line)
+                continue
+            block_indent = None
+        quote = None
+        i = 0
+        n = len(raw)
+        while i < n:
+            c = raw[i]
+            if quote == "'":
+                if c == "'" and i + 1 < n and raw[i + 1] == "'":
+                    i += 2
+                    continue
+                if c == "'":
+                    quote = None
+                i += 1
+                continue
+            if quote == '"':
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == '"':
+                    quote = None
+                i += 1
+                continue
+            if c == '"':
+                quote = '"'
+                i += 1
+                continue
+            if c == "'":
+                prev = raw[i - 1] if i else " "
+                if not (prev.isalnum() or prev in "_-"):
+                    quote = "'"
+                i += 1
+                continue
+            if c == "#" and (i == 0 or raw[i - 1] in " \t"):
+                hits.append(fail(path, text, offset + i, "yaml comment"))
+                break
+            i += 1
+        if yaml_block_header(raw):
+            block_indent = indent
+        offset += len(line)
+    return hits
+
+
+def skip_python_string(text, i):
+    n = len(text)
+    if text.startswith('"""', i) or text.startswith("'''", i):
+        quote = text[i : i + 3]
+        j = text.find(quote, i + 3)
+        return n if j < 0 else j + 3
+    quote = text[i]
+    i += 1
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == quote:
+            return i + 1
+        i += 1
+    return n
+
+
+def python_comments(path, text):
     hits = []
     i = 0
     n = len(text)
-    quote = None
+    if text.startswith("#!"):
+        nl = text.find("\n")
+        i = n if nl < 0 else nl + 1
     while i < n:
-        c = text[i]
-        if quote:
-            if quote == '"' and c == "\\":
-                i += 2
-                continue
-            if c == quote:
-                quote = None
-            i += 1
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            i = skip_python_string(text, i)
             continue
+        c = text[i]
         if c in "\"'":
-            quote = c
-            i += 1
+            i = skip_python_string(text, i)
             continue
         if c == "#":
-            prev = text[i - 1] if i else "\n"
-            if prev in " \t\n" or i == 0:
-                hits.append(fail(path, text, i, "yaml comment"))
-                nl = text.find("\n", i)
-                i = n if nl < 0 else nl + 1
-                continue
+            hits.append(fail(path, text, i, "python comment"))
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
         i += 1
     return hits
 
@@ -397,6 +476,8 @@ def scan_file(path):
         return yaml_comments(path, text)
     if path.endswith(".sh") or path.startswith(".githooks/"):
         return shell_comments(path, text)
+    if path.endswith(".py"):
+        return python_comments(path, text)
     return []
 
 
