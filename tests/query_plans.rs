@@ -302,18 +302,18 @@ fn record_scale_node(store: &mut GraphStore, i: usize) {
     store
         .record_node(2, &node, "node", Some("v"))
         .expect("node");
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         store.record_node(2, &node, "task", None).expect("task");
     }
-    if i % 5 == 0 {
+    if i.is_multiple_of(5) {
         store.record_node(2, &node, "note", None).expect("note");
     }
 }
 
 fn wide_filters() -> (Vec<String>, Vec<String>) {
     let mut all_of = Vec::new();
-    for i in 0..1001 {
-        all_of.push(if i % 2 == 0 { "node" } else { "task" }.to_string());
+    for i in 0..1001usize {
+        all_of.push(if i.is_multiple_of(2) { "node" } else { "task" }.to_string());
     }
     all_of.push("node".into());
     all_of.push("task".into());

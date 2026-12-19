@@ -114,7 +114,7 @@ fn populate(path: &Path, events: usize, uncheckpointed: bool) -> GraphStore {
     store.add_kind(1, "link").expect("link kind");
     store.add_kind(1, "task").expect("task kind");
     let mut written = 4;
-    let mut i = 0;
+    let mut i = 0usize;
     while written < events {
         let node = format!("n{i}");
         store
@@ -133,7 +133,7 @@ fn populate(path: &Path, events: usize, uncheckpointed: bool) -> GraphStore {
                 .expect("edge");
             written += 1;
         }
-        if written < events && i % 3 == 0 {
+        if written < events && i.is_multiple_of(3) {
             store
                 .acquire_claim(4, &node, "alice", 1000, Uuid::from_u128(i as u128 + 1))
                 .expect("claim");
