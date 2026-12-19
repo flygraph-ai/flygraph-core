@@ -1,6 +1,33 @@
 # flygraph-core
 
-An append-only, event-sourced graph in one SQLite file. Every behaviour below is an example that `cargo test` runs.
+This crate stores an append-only, event-sourced graph in SQLite.
+WAL mode creates `-wal` and `-shm` sidecar files beside the database file.
+Every behaviour below is an example that `cargo test` runs.
+
+## Technical Names and Technical Verbs
+
+Use these names and verbs with one meaning.
+
+| Technical Name | Meaning |
+|---|---|
+| `GraphStore` | The write boundary of one store |
+| Event | One append-only change with an event ID and a recorded time |
+| Node | An entity that carries kinds |
+| Edge | A directed link from one node to another node |
+| Kind | A label from the vocabulary |
+| Claim | A time-limited lease on one node |
+| Vocabulary | The set of kinds that a node or an edge can use |
+| `StoreError` | The error type of every public method |
+
+| Technical Verb | Meaning |
+|---|---|
+| open | Create a store or load a store that this library wrote |
+| add | Put a new kind in the vocabulary |
+| retire | End a kind, a node, an edge, or a lease for good |
+| record | Append a node row or an edge row |
+| acquire | Take a lease on a node |
+| transfer | Replace a live lease in one event |
+| read | Return rows from the store |
 
 ## Open a store
 
@@ -97,7 +124,12 @@ assert_eq!(again.to_string(), "INVARIANT: cannot re-add retired kind");
 
 ## Reserved names
 
-Every name that starts with `flygraph:` belongs to the library. A new store holds two of them, `flygraph:retired` and `flygraph:lease`; neither can be retired, and no name with the prefix can be added. The prefix is matched exactly, so `flygraph` and `Flygraph:x` are ordinary names. So is the bare word `retired`: a row of that kind can carry a value and retires nothing.
+Every name that starts with `flygraph:` belongs to the library.
+A new store holds two of them, `flygraph:retired` and `flygraph:lease`.
+Neither seed kind can be retired, and no name with the prefix can be added.
+The prefix match is exact, so `flygraph` and `Flygraph:x` are ordinary names.
+The bare word `retired` is also ordinary: a row of that kind can carry a value and retires nothing.
+In version 0.5.0 the seed kind `flygraph:lease` stays active, so a node or an edge can still use that kind as a label.
 
 ```rust
 use flygraph_core::{GraphStore, StoreError};
@@ -132,6 +164,14 @@ store.record_node(3, "a", "retired", Some("still here"))?;
 assert_eq!(store.active_node("a")?.len(), 1);
 store.record_node(4, "a", "flygraph:retired", None)?;
 assert!(store.active_node("a")?.is_empty());
+
+store.add_kind(5, "node")?;
+store.record_node(5, "b", "node", None)?;
+store.record_node(5, "c", "node", None)?;
+store.record_node(5, "b", "flygraph:lease", Some("label"))?;
+store.record_edge(5, "bc", "b", "c", "flygraph:lease")?;
+assert_eq!(store.active_node("b")?.len(), 2);
+assert_eq!(store.active_edge("bc")?.expect("edge").kind, "flygraph:lease");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -379,7 +419,13 @@ assert_eq!(cells(&finished), [("a", "done"), ("a", "task")]);
 
 ## Unclaimed nodes
 
-`unclaimed_nodes` applies the same filter and leaves out every node that has a live lease at `now`. It returns the oldest node first, by the first time each node was recorded, so that recording a node again does not move it, and it keeps the rows of a node together. The limit counts nodes, and a retired node takes no place in it. A node it returns can be claimed at `now` or later, until another write claims or retires it.
+`unclaimed_nodes` uses the same kind filter as `nodes_by_kinds`.
+The read leaves out every node that holds a live lease at `now`.
+The read returns the oldest node first, by the first event ID of each node.
+A later write on the same node does not change that order.
+The read keeps the rows of one node together.
+The limit counts nodes, and a retired node takes no place in the limit.
+A returned node can take a lease at `now` or later, until another write claims or retires the node.
 
 ```rust
 use flygraph_core::{GraphStore, NodeRow, Uuid};
@@ -422,6 +468,25 @@ assert_eq!(cells(&after_expiry), [("a", "task")]);
 store.record_node(8, "b", "flygraph:retired", None)?;
 let skipping_retired = store.unclaimed_nodes(&["task"], &[], 59, 1)?;
 assert_eq!(cells(&skipping_retired), [("c", "task")]);
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+The order uses the first event ID of each node.
+A write with an earlier `now` still records at the last recorded time.
+
+```rust
+use flygraph_core::{GraphStore, NodeRow};
+
+fn ids(rows: &[NodeRow]) -> Vec<&str> {
+    rows.iter().map(|row| row.node_id.as_str()).collect()
+}
+
+let mut store = GraphStore::open_in_memory()?;
+store.add_kind(10, "task")?;
+store.record_node(10, "a", "task", None)?;
+store.record_node(1, "b", "task", None)?;
+assert_eq!(store.last_recorded_at()?, 10);
+assert_eq!(ids(&store.unclaimed_nodes(&["task"], &[], 10, u32::MAX)?), ["a", "b"]);
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -599,7 +664,10 @@ assert_eq!(
 
 ## A `now` before the last event
 
-`active_lease`, `unclaimed_nodes` and `active_claims` take `now` as a write does: a `now` earlier than the time of the last event is read as that time, and a later `now` is used as given. `claim_history` is the read that shows what was held and when.
+`active_lease`, `unclaimed_nodes`, and `active_claims` clamp `now`.
+The effective time is `max(now, last recorded time)`.
+A later `now` stays as given.
+`claim_history` shows what the store held and when.
 
 ```rust
 use flygraph_core::{GraphStore, Uuid};
@@ -688,5 +756,172 @@ assert_eq!(store.vocabulary()?.version, 1);
 let storage = GraphStore::open("/no/such/directory/graph.db").unwrap_err();
 assert!(matches!(storage, StoreError::Storage(_)));
 assert!(storage.to_string().starts_with("STORAGE:"));
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+## Guarantees and limits
+
+This section states three tiers for version 0.5.0.
+The examples below run under `cargo test`.
+
+### Formally proved in Lean 4
+
+Lean 4 proves internal consistency of the sequential `step` machine.
+The model lives in `tests/flygraph-core.lean`.
+The proofs cover append-only model steps and contiguous event IDs.
+The proofs cover a monotonic clock and the `now` clamp.
+The proofs cover vocabulary rules, reserved-prefix rules, and retirement rules.
+The proofs cover one active lease per node.
+The proofs cover every read definition and its order.
+
+Lean does not prove direct-SQL enforcement.
+The model abstracts away SQLite, WAL, triggers, the format stamp, `Storage` errors, and `i64` bounds.
+A write at `now = i64::MAX` pins the monotonic clock.
+Later leases cannot start, because `expires_at` must be greater than the recorded time.
+
+```rust
+use flygraph_core::{GraphStore, Uuid};
+
+let mut store = GraphStore::open_in_memory()?;
+store.add_kind(1, "node")?;
+store.record_node(1, "job", "node", None)?;
+store.add_kind(i64::MAX, "later")?;
+assert_eq!(store.last_recorded_at()?, i64::MAX);
+let pinned = store
+    .acquire_claim(i64::MAX, "job", "alice", i64::MAX, Uuid::new_v4())
+    .unwrap_err();
+assert_eq!(pinned.to_string(), "INVARIANT: expires_at must be > recorded_at");
+store.add_kind(0, "still")?;
+assert_eq!(store.last_recorded_at()?, i64::MAX);
+let later = store
+    .acquire_claim(0, "job", "alice", i64::MAX, Uuid::new_v4())
+    .unwrap_err();
+assert_eq!(later.to_string(), "INVARIANT: expires_at must be > recorded_at");
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+`cargo test` compares Lean traces with `tests/oracle/mod.rs`.
+Property tests compare the oracle with `GraphStore`.
+
+### Enforced by Rust and SQLite
+
+`GraphStore` is the write boundary.
+Triggers block `UPDATE` and `DELETE`.
+`open` checks the format stamp.
+WAL mode creates `-wal` and `-shm` sidecar files beside the database file.
+Each write uses `BEGIN IMMEDIATE`.
+`GraphStore` implements `Send`.
+`GraphStore` implements `!Sync`.
+Writes take `&mut self`.
+The default busy timeout is about 5 seconds.
+A locked write returns `StoreError::Storage("STORAGE: database is locked")`.
+Each read statement is atomic.
+`vocabulary()` wraps its two queries in one transaction.
+
+```rust
+use flygraph_core::{GraphStore, StoreError, Uuid};
+use rusqlite::Connection;
+
+fn assert_send<T: Send>(_: T) {}
+
+let dir = std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4()));
+std::fs::create_dir_all(&dir).expect("temp dir");
+let path = dir.join("graph.db");
+
+let store = GraphStore::open(&path)?;
+assert!(path.exists());
+assert!(dir.join("graph.db-wal").exists());
+assert!(dir.join("graph.db-shm").exists());
+assert_send(store);
+
+let store = GraphStore::open(&path)?;
+let conn = Connection::open(&path).expect("raw open");
+let timeout: i64 = conn
+    .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+    .expect("busy_timeout");
+assert_eq!(timeout, 5000);
+assert!(conn.execute_batch("UPDATE events SET recorded_at = recorded_at").is_err());
+assert!(conn.execute_batch("DELETE FROM events").is_err());
+conn.pragma_update(None, "user_version", 4).expect("restamp");
+drop(conn);
+drop(store);
+let refused = GraphStore::open(&path).unwrap_err();
+assert!(matches!(refused, StoreError::Storage(_)));
+std::fs::remove_dir_all(&dir).expect("clean up");
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+```rust
+use flygraph_core::GraphStore;
+
+let store = GraphStore::open_in_memory()?;
+let vocabulary = store.vocabulary()?;
+assert_eq!(vocabulary.version, 1);
+assert_eq!(vocabulary.kinds, ["flygraph:lease", "flygraph:retired"]);
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+### Not guaranteed
+
+The library does not set `PRAGMA synchronous`.
+SQLite keeps its default value.
+The library does not add crash recovery beyond SQLite WAL recovery.
+The library does not stop an external process that changes the schema or the triggers.
+Each read call sees the store at that call.
+A later read can see a write from another `GraphStore` on the same file.
+`StoreError::Storage` holds busy errors and corrupt-file errors.
+The caller must inspect the message text to tell those errors apart.
+In version 0.5.0 the prefix `flygraph:` blocks new vocabulary kinds.
+The active seed kind `flygraph:lease` can still label nodes and edges.
+
+```rust
+use flygraph_core::{GraphStore, Uuid};
+use rusqlite::Connection;
+
+let dir = std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4()));
+std::fs::create_dir_all(&dir).expect("temp dir");
+let path = dir.join("graph.db");
+let mut store = GraphStore::open(&path)?;
+let conn = Connection::open(&path).expect("raw open");
+let synchronous: i64 = conn
+    .query_row("PRAGMA synchronous", [], |row| row.get(0))
+    .expect("synchronous");
+assert_eq!(synchronous, 2);
+
+store.add_kind(1, "node")?;
+store.record_node(1, "a", "node", None)?;
+store.record_node(1, "b", "node", None)?;
+let before = store.active_nodes()?;
+let mut other = GraphStore::open(&path)?;
+other.record_node(2, "c", "node", None)?;
+assert_ne!(store.active_nodes()?, before);
+store.record_node(2, "a", "flygraph:lease", Some("label"))?;
+store.record_edge(2, "ab", "a", "b", "flygraph:lease")?;
+assert_eq!(store.active_edge("ab")?.expect("edge").kind, "flygraph:lease");
+drop(other);
+let reserved = store.add_kind(3, "flygraph:other").unwrap_err();
+assert_eq!(reserved.to_string(), "INVARIANT: kind name is reserved");
+drop(conn);
+drop(store);
+std::fs::remove_dir_all(&dir).expect("clean up");
+# Ok::<(), flygraph_core::StoreError>(())
+```
+
+A locked write returns `STORAGE: database is locked` after the default busy timeout.
+A corrupt file also returns `StoreError::Storage`.
+The caller reads the message text to tell those two cases apart.
+
+```rust
+use flygraph_core::{GraphStore, StoreError, Uuid};
+
+let dir = std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4()));
+std::fs::create_dir_all(&dir).expect("temp dir");
+let junk = dir.join("junk.db");
+std::fs::write(&junk, [0x5A_u8; 4096]).expect("junk file");
+let corrupt = GraphStore::open(&junk).unwrap_err();
+assert!(matches!(corrupt, StoreError::Storage(_)));
+assert!(corrupt.to_string().starts_with("STORAGE:"));
+assert_ne!(corrupt.to_string(), "STORAGE: database is locked");
+std::fs::remove_dir_all(&dir).expect("clean up");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
