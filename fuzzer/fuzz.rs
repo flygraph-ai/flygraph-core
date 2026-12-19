@@ -1,8 +1,11 @@
 #[path = "../tests/oracle/mod.rs"]
 mod oracle;
 
-use oracle::{GraphState, StoreError, VocabAction, WriteOp};
-use rusqlite::{Connection, params};
+use flygraph_core::{
+    Change, ClaimRow, EdgeRow, EventId, GraphStore, KindRow, NodeRow, Recorded, StoreError, Uuid,
+};
+use oracle::{GraphState, VocabAction, WriteOp};
+use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +41,22 @@ impl Rng {
     fn chance(&mut self, pct: u64) -> bool {
         self.below(100) < pct
     }
+}
+
+fn claim_uuid(label: &str) -> String {
+    if Uuid::parse_str(label).is_ok() {
+        return label.to_string();
+    }
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in label.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Uuid::from_u128((u128::from(hash) << 64) | u128::from(hash | 1)).to_string()
+}
+
+fn parse_claim(claim_id: &str) -> Uuid {
+    Uuid::parse_str(claim_id).expect("claim ids are UUIDs")
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Default)]
@@ -257,92 +276,88 @@ fn diff_full(a: &Full, b: &Full) -> String {
     out
 }
 
-type ClaimTuple = (i64, String, String, String, String, i64);
-type NodeTuple = (i64, String, String, Option<String>);
-
-const READ_CLAIMS: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
-     FROM unretired_leases WHERE expires_at > MAX((SELECT recorded_at FROM event_clock), ?1) \
-     ORDER BY event_id DESC";
-
-const READ_LEASE: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
-     FROM unretired_leases \
-     WHERE node_id = ?1 AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?2) \
-     ORDER BY event_id DESC LIMIT 1";
-
-const WITH_MATCHED_NODES: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
-     FROM nodes GROUP BY node_id HAVING SUM(kind = 'flygraph:retired') = 0";
-
-const AND_CARRIES: &str = " AND SUM(kind = ?) > 0";
-
-const AND_LACKS: &str = " AND SUM(kind = ?) = 0";
-
-const AND_UNCLAIMED: &str = " AND NOT EXISTS (SELECT 1 FROM unretired_leases \
-     WHERE node_id = nodes.node_id \
-     AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?))";
-
-const OLDEST_FIRST: &str = " ORDER BY first ASC LIMIT ?) \
-     SELECT n.event_id, n.node_id, n.kind, n.value \
-     FROM matched m JOIN active_nodes n ON n.node_id = m.node_id \
-     ORDER BY m.first ASC, n.event_id DESC";
-
-const READS: [&str; 7] = [
-    READ_CLAIMS,
-    READ_LEASE,
-    WITH_MATCHED_NODES,
-    AND_CARRIES,
-    AND_LACKS,
-    AND_UNCLAIMED,
-    OLDEST_FIRST,
-];
-
-fn check_reads_match_store() {
-    let store: String = include_str!("../src/store.rs")
-        .split("\\\n")
-        .map(str::trim_start)
-        .collect();
-    for sql in READS {
-        assert!(
-            store.contains(&format!("\"{sql}\"")),
-            "src/store.rs has no statement {sql:?}"
-        );
+fn as_oracle_error(error: StoreError) -> oracle::StoreError {
+    match error {
+        StoreError::InvariantViolation(m) => oracle::StoreError::InvariantViolation(m),
+        StoreError::ClaimConflict(m) => oracle::StoreError::ClaimConflict(m),
+        StoreError::NotFound(m) => oracle::StoreError::NotFound(m),
+        StoreError::Storage(m) => oracle::StoreError::Storage(m),
     }
 }
 
-fn rows<T>(
-    c: &Connection,
-    sql: &str,
-    p: &[&dyn rusqlite::ToSql],
-    f: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Vec<T> {
-    let mut st = c.prepare_cached(sql).expect("prepare");
-    let rows = st.query_map(p, f).expect("query");
-    rows.map(|r| r.expect("row")).collect()
+fn as_oracle_node(row: &NodeRow) -> oracle::NodeRow {
+    oracle::NodeRow {
+        event_id: row.event_id.0,
+        node_id: row.node_id.clone(),
+        kind: row.kind.clone(),
+        value: row.value.clone(),
+    }
 }
 
-fn claim_tuple(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimTuple> {
-    Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-    ))
+fn as_oracle_edge(row: &EdgeRow) -> oracle::EdgeRow {
+    oracle::EdgeRow {
+        event_id: row.event_id.0,
+        edge_id: row.edge_id.clone(),
+        src_node_id: row.src_node_id.clone(),
+        dst_node_id: row.dst_node_id.clone(),
+        kind: row.kind.clone(),
+    }
 }
 
-fn node_tuple(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeTuple> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+fn as_oracle_claim(row: &ClaimRow) -> oracle::ClaimRow {
+    oracle::ClaimRow {
+        event_id: row.event_id.0,
+        claim_id: row.claim_id.to_string(),
+        node_id: row.node_id.clone(),
+        holder: row.holder.clone(),
+        kind: row.kind.clone(),
+        expires_at: row.expires_at,
+    }
 }
 
-fn oracle_claim(c: oracle::ClaimRow) -> ClaimTuple {
-    (
-        c.event_id,
-        c.claim_id,
-        c.node_id,
-        c.holder,
-        c.kind,
-        c.expires_at,
-    )
+fn as_oracle_change(change: &Change) -> oracle::Change {
+    match change {
+        Change::Kind(KindRow {
+            event_id,
+            kind,
+            version,
+            retired,
+        }) => oracle::Change::Vocab(oracle::VocabRow {
+            event_id: event_id.0,
+            kind: kind.clone(),
+            action: if *retired {
+                VocabAction::Retire
+            } else {
+                VocabAction::Add
+            },
+            version: *version as u64,
+        }),
+        Change::Node(row) => oracle::Change::Node(as_oracle_node(row)),
+        Change::Edge(row) => oracle::Change::Edge(as_oracle_edge(row)),
+        Change::Claim(row) => oracle::Change::Claim(as_oracle_claim(row)),
+    }
+}
+
+fn timed_nodes(rows: &[Recorded<NodeRow>]) -> Vec<(i64, oracle::NodeRow)> {
+    rows.iter()
+        .map(|row| (row.recorded_at, as_oracle_node(&row.row)))
+        .collect()
+}
+
+fn timed_claims(rows: &[Recorded<ClaimRow>]) -> Vec<(i64, oracle::ClaimRow)> {
+    rows.iter()
+        .map(|row| (row.recorded_at, as_oracle_claim(&row.row)))
+        .collect()
+}
+
+fn timed_changes(rows: &[Recorded<Change>]) -> Vec<(i64, oracle::Change)> {
+    rows.iter()
+        .map(|row| (row.recorded_at, as_oracle_change(&row.row)))
+        .collect()
+}
+
+fn kinds(list: &[String]) -> Vec<&str> {
+    list.iter().map(String::as_str).collect()
 }
 
 fn read_times(s: &GraphState) -> Vec<i64> {
@@ -377,188 +392,340 @@ fn read_filters(s: &GraphState) -> Vec<(Vec<String>, Vec<String>, u32)> {
         .map(|n| n.kind.clone())
         .into_iter()
         .collect();
+    let mut long_all = oldest.clone();
+    long_all.extend(newest.clone());
+    long_all.push("node".into());
+    long_all.push("node".into());
     vec![
         (vec![], vec![], u32::MAX),
         (oldest.clone(), vec![], 2),
-        (oldest, newest, 1),
+        (oldest, newest.clone(), 1),
+        (long_all, newest, 3),
     ]
 }
 
-fn db_unclaimed(
-    c: &Connection,
-    all_of: &[String],
-    none_of: &[String],
-    now: i64,
-    limit: u32,
-) -> Vec<NodeTuple> {
-    let sql = [
-        WITH_MATCHED_NODES,
-        &AND_CARRIES.repeat(all_of.len()),
-        &AND_LACKS.repeat(none_of.len()),
-        AND_UNCLAIMED,
-        OLDEST_FIRST,
-    ]
-    .concat();
-    let mut p: Vec<&dyn rusqlite::ToSql> = Vec::new();
-    for k in all_of.iter().chain(none_of) {
-        p.push(k);
-    }
-    p.push(&now);
-    p.push(&limit);
-    rows(c, &sql, &p, node_tuple)
+fn queried_ids(s: &GraphState) -> (Vec<String>, Vec<String>) {
+    let mut nodes: Vec<String> = s.nodes.iter().map(|n| n.node_id.clone()).collect();
+    nodes.push("absent".into());
+    nodes.push(String::new());
+    let nodes = oracle::distinct_ids(&nodes);
+    let mut edges: Vec<String> = s.edges.iter().map(|e| e.edge_id.clone()).collect();
+    edges.push("absent".into());
+    let edges = oracle::distinct_ids(&edges);
+    (nodes, edges)
 }
 
-fn diff_reads(c: &Connection, s: &GraphState) -> String {
+fn push_diff(out: &mut String, label: &str, got: impl std::fmt::Debug, want: impl std::fmt::Debug) {
+    out.push_str(&format!(
+        "  {label}:\n    store: {got:?}\n    oracle: {want:?}\n"
+    ));
+}
+
+fn diff_reads(store: &GraphStore, s: &GraphState) -> String {
     let mut out = String::new();
-    let clock = s.last_recorded_at();
-    let mut ids: Vec<String> = s.nodes.iter().map(|n| n.node_id.clone()).collect();
-    ids.push("absent".into());
-    let ids = oracle::distinct_ids(&ids);
+    let clock = match store.last_recorded_at() {
+        Ok(clock) => clock,
+        Err(error) => {
+            push_diff(&mut out, "last_recorded_at", error, s.last_recorded_at());
+            return out;
+        }
+    };
+    if clock != s.last_recorded_at() {
+        push_diff(&mut out, "last_recorded_at", clock, s.last_recorded_at());
+    }
+    match store.vocabulary() {
+        Ok(vocabulary) => {
+            if vocabulary.version as u64 != s.vocab_version()
+                || vocabulary.kinds != s.active_vocabulary()
+            {
+                push_diff(
+                    &mut out,
+                    "vocabulary",
+                    vocabulary,
+                    (s.vocab_version(), s.active_vocabulary()),
+                );
+            }
+        }
+        Err(error) => push_diff(&mut out, "vocabulary", error, s.active_vocabulary()),
+    }
+    match store.active_nodes() {
+        Ok(rows) => {
+            let got: Vec<_> = rows.iter().map(as_oracle_node).collect();
+            if got != s.active_nodes() {
+                push_diff(&mut out, "active_nodes", got, s.active_nodes());
+            }
+        }
+        Err(error) => push_diff(&mut out, "active_nodes", error, s.active_nodes()),
+    }
+    match store.active_edges() {
+        Ok(rows) => {
+            let got: Vec<_> = rows.iter().map(as_oracle_edge).collect();
+            if got != s.active_edges() {
+                push_diff(&mut out, "active_edges", got, s.active_edges());
+            }
+        }
+        Err(error) => push_diff(&mut out, "active_edges", error, s.active_edges()),
+    }
+    let (nodes, edges) = queried_ids(s);
     let filters = read_filters(s);
     for (i, now) in read_times(s).into_iter().enumerate() {
-        let got = rows(c, READ_CLAIMS, &[&now], claim_tuple);
-        let want: Vec<ClaimTuple> = s.active_claims(now).into_iter().map(oracle_claim).collect();
-        if got != want {
-            out.push_str(&format!(
-                "  active_claims now={now} clock={clock}:\n    sqlite: {got:?}\n    oracle: {want:?}\n"
-            ));
+        match store.active_claims(now) {
+            Ok(rows) => {
+                let got: Vec<_> = rows.iter().map(as_oracle_claim).collect();
+                if got != s.active_claims(now) {
+                    push_diff(
+                        &mut out,
+                        &format!("active_claims now={now}"),
+                        got,
+                        s.active_claims(now),
+                    );
+                }
+            }
+            Err(error) => push_diff(
+                &mut out,
+                &format!("active_claims now={now}"),
+                error,
+                s.active_claims(now),
+            ),
         }
-        for id in &ids {
-            let got = rows(c, READ_LEASE, &[id, &now], claim_tuple).pop();
-            let want = s.lease_on(id, now).map(oracle_claim);
-            if got != want {
-                out.push_str(&format!(
-                    "  active_lease {id:?} now={now} clock={clock}:\n    sqlite: {got:?}\n    oracle: {want:?}\n"
-                ));
+        for id in &nodes {
+            match store.active_node(id) {
+                Ok(rows) => {
+                    let got: Vec<_> = rows.iter().map(as_oracle_node).collect();
+                    if got != s.node_by_id(id) {
+                        push_diff(
+                            &mut out,
+                            &format!("active_node {id:?}"),
+                            got,
+                            s.node_by_id(id),
+                        );
+                    }
+                }
+                Err(error) => push_diff(
+                    &mut out,
+                    &format!("active_node {id:?}"),
+                    error,
+                    s.node_by_id(id),
+                ),
+            }
+            match store.active_lease(id, now) {
+                Ok(row) => {
+                    let got = row.as_ref().map(as_oracle_claim);
+                    if got != s.lease_on(id, now) {
+                        push_diff(
+                            &mut out,
+                            &format!("active_lease {id:?} now={now}"),
+                            got,
+                            s.lease_on(id, now),
+                        );
+                    }
+                }
+                Err(error) => push_diff(
+                    &mut out,
+                    &format!("active_lease {id:?} now={now}"),
+                    error,
+                    s.lease_on(id, now),
+                ),
+            }
+            match store.edges_from(id) {
+                Ok(rows) => {
+                    let got: Vec<_> = rows.iter().map(as_oracle_edge).collect();
+                    if got != s.edges_from(id) {
+                        push_diff(
+                            &mut out,
+                            &format!("edges_from {id:?}"),
+                            got,
+                            s.edges_from(id),
+                        );
+                    }
+                }
+                Err(error) => push_diff(
+                    &mut out,
+                    &format!("edges_from {id:?}"),
+                    error,
+                    s.edges_from(id),
+                ),
+            }
+            match store.edges_to(id) {
+                Ok(rows) => {
+                    let got: Vec<_> = rows.iter().map(as_oracle_edge).collect();
+                    if got != s.edges_to(id) {
+                        push_diff(&mut out, &format!("edges_to {id:?}"), got, s.edges_to(id));
+                    }
+                }
+                Err(error) => {
+                    push_diff(&mut out, &format!("edges_to {id:?}"), error, s.edges_to(id))
+                }
+            }
+            match store.node_history(id) {
+                Ok(rows) => {
+                    let got = timed_nodes(&rows);
+                    if got != s.node_history(id) {
+                        push_diff(
+                            &mut out,
+                            &format!("node_history {id:?}"),
+                            got,
+                            s.node_history(id),
+                        );
+                    }
+                }
+                Err(error) => push_diff(
+                    &mut out,
+                    &format!("node_history {id:?}"),
+                    error,
+                    s.node_history(id),
+                ),
+            }
+            match store.claim_history(id) {
+                Ok(rows) => {
+                    let got = timed_claims(&rows);
+                    if got != s.claim_history(id) {
+                        push_diff(
+                            &mut out,
+                            &format!("claim_history {id:?}"),
+                            got,
+                            s.claim_history(id),
+                        );
+                    }
+                }
+                Err(error) => push_diff(
+                    &mut out,
+                    &format!("claim_history {id:?}"),
+                    error,
+                    s.claim_history(id),
+                ),
+            }
+        }
+        for id in &edges {
+            match store.active_edge(id) {
+                Ok(row) => {
+                    let got = row.as_ref().map(as_oracle_edge);
+                    if got != s.edge_by_id(id) {
+                        push_diff(
+                            &mut out,
+                            &format!("active_edge {id:?}"),
+                            got,
+                            s.edge_by_id(id),
+                        );
+                    }
+                }
+                Err(error) => push_diff(
+                    &mut out,
+                    &format!("active_edge {id:?}"),
+                    error,
+                    s.edge_by_id(id),
+                ),
             }
         }
         let (all_of, none_of, limit) = &filters[i % filters.len()];
-        let got = db_unclaimed(c, all_of, none_of, now, *limit);
-        let want: Vec<NodeTuple> = s
-            .unclaimed_nodes(all_of, none_of, now, *limit as usize)
-            .into_iter()
-            .map(|n| (n.event_id, n.node_id, n.kind, n.value))
-            .collect();
-        if got != want {
-            out.push_str(&format!(
-                "  unclaimed_nodes {all_of:?} {none_of:?} limit={limit} now={now} clock={clock}:\n    sqlite: {got:?}\n    oracle: {want:?}\n"
-            ));
+        let all_refs = kinds(all_of);
+        let none_refs = kinds(none_of);
+        match store.nodes_by_kinds(&all_refs, &none_refs, *limit) {
+            Ok(rows) => {
+                let got: Vec<_> = rows.iter().map(as_oracle_node).collect();
+                let want = s.nodes_by_kinds(all_of, none_of, *limit as usize);
+                if got != want {
+                    push_diff(
+                        &mut out,
+                        &format!("nodes_by_kinds {all_of:?} {none_of:?} limit={limit}"),
+                        got,
+                        want,
+                    );
+                }
+            }
+            Err(error) => push_diff(
+                &mut out,
+                "nodes_by_kinds",
+                error,
+                s.nodes_by_kinds(all_of, none_of, *limit as usize),
+            ),
+        }
+        match store.unclaimed_nodes(&all_refs, &none_refs, now, *limit) {
+            Ok(rows) => {
+                let got: Vec<_> = rows.iter().map(as_oracle_node).collect();
+                let want = s.unclaimed_nodes(all_of, none_of, now, *limit as usize);
+                if got != want {
+                    push_diff(
+                        &mut out,
+                        &format!("unclaimed_nodes {all_of:?} {none_of:?} limit={limit} now={now}"),
+                        got,
+                        want,
+                    );
+                }
+            }
+            Err(error) => push_diff(
+                &mut out,
+                "unclaimed_nodes",
+                error,
+                s.unclaimed_nodes(all_of, none_of, now, *limit as usize),
+            ),
+        }
+    }
+    let last = s.last_event_id();
+    for after in [-1, 0, last, last + 1] {
+        match store.events_after(EventId(after), 8) {
+            Ok(rows) => {
+                let got = timed_changes(&rows);
+                let want = s.events_after(after, 8);
+                if got != want {
+                    push_diff(&mut out, &format!("events_after {after}"), got, want);
+                }
+            }
+            Err(error) => push_diff(
+                &mut out,
+                &format!("events_after {after}"),
+                error,
+                s.events_after(after, 8),
+            ),
         }
     }
     out
 }
 
-fn payload(c: &Connection, eid: i64, op: &WriteOp) -> rusqlite::Result<()> {
+fn apply_store(store: &mut GraphStore, now: i64, op: &WriteOp) -> Result<i64, StoreError> {
     match op {
-        WriteOp::AddKind { kind } => {
-            c.prepare_cached("INSERT INTO vocabulary (kind, event_id, version) VALUES (?1, ?2, 1 + (SELECT version FROM vocabulary_version))")?
-                .execute(params![kind, eid])?;
-        }
-        WriteOp::RetireKind { kind } => {
-            c.prepare_cached("INSERT INTO vocabulary_retirements (kind, event_id, version) VALUES (?1, ?2, 1 + (SELECT version FROM vocabulary_version))")?
-                .execute(params![kind, eid])?;
-        }
+        WriteOp::AddKind { kind } => store.add_kind(now, kind).map(|id| id.0),
+        WriteOp::RetireKind { kind } => store.retire_kind(now, kind).map(|id| id.0),
         WriteOp::RecordNode {
             node_id,
             kind,
             value,
-        } => {
-            c.prepare_cached(
-                "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (?1, ?2, ?3, ?4)",
-            )?
-            .execute(params![eid, node_id, kind, value])?;
-        }
+        } => store
+            .record_node(now, node_id, kind, value.as_deref())
+            .map(|id| id.0),
         WriteOp::RecordEdge {
             edge_id,
             src,
             dst,
             kind,
-        } => {
-            c.prepare_cached("INSERT INTO edges (event_id, edge_id, src_node_id, dst_node_id, kind) VALUES (?1, ?2, ?3, ?4, ?5)")?
-                .execute(params![eid, edge_id, src, dst, kind])?;
-        }
+        } => store
+            .record_edge(now, edge_id, src, dst, kind)
+            .map(|id| id.0),
         WriteOp::AcquireClaim {
             node_id,
             holder,
             expires_at,
             claim_id,
-        } => {
-            c.prepare_cached("INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, ?3, ?4, 'flygraph:lease', ?5)")?
-                .execute(params![eid, claim_id, node_id, holder, expires_at])?;
-        }
-        WriteOp::RetireClaim { claim_id } => {
-            tombstone(c, eid, claim_id)?;
-        }
+        } => store
+            .acquire_claim(now, node_id, holder, *expires_at, parse_claim(claim_id))
+            .map(|id| id.0),
+        WriteOp::RetireClaim { claim_id } => store
+            .retire_claim(now, parse_claim(claim_id))
+            .map(|id| id.0),
         WriteOp::TransferClaim {
             old_claim_id,
             new_holder,
             new_expires_at,
             new_claim_id,
-        } => {
-            tombstone(c, eid, old_claim_id)?;
-            c.prepare_cached(
-                "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
-                 (SELECT node_id FROM claims WHERE claim_id = ?3 AND kind = 'flygraph:lease'), ?4, 'flygraph:lease', ?5)",
-            )?
-            .execute(params![eid, new_claim_id, old_claim_id, new_holder, new_expires_at])?;
-        }
-    }
-    Ok(())
-}
-
-fn tombstone(c: &Connection, eid: i64, cid: &str) -> rusqlite::Result<()> {
-    c.prepare_cached(
-        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) VALUES (?1, ?2, \
-         (SELECT node_id FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), \
-         (SELECT holder FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'), 'flygraph:retired', \
-         (SELECT expires_at FROM claims WHERE claim_id = ?2 AND kind = 'flygraph:lease'))",
-    )?
-    .execute(params![eid, cid])?;
-    Ok(())
-}
-
-fn apply_sql(c: &Connection, now: i64, op: &WriteOp) -> Result<i64, String> {
-    c.execute_batch("BEGIN IMMEDIATE")
-        .map_err(|e| format!("BEGIN failed: {e}"))?;
-    let r = (|| -> rusqlite::Result<i64> {
-        let eid: i64 = c
-            .prepare_cached(
-                "INSERT INTO events (event_id, recorded_at) VALUES ((SELECT MAX(event_id) FROM events) + 1, \
-                 MAX((SELECT recorded_at FROM event_clock), ?1)) RETURNING event_id",
-            )?
-            .query_row(params![now], |r| r.get(0))?;
-        payload(c, eid, op)?;
-        Ok(eid)
-    })();
-    match r {
-        Ok(eid) => {
-            c.execute_batch("COMMIT")
-                .map_err(|e| format!("COMMIT failed: {e}"))?;
-            Ok(eid)
-        }
-        Err(e) => {
-            c.execute_batch("ROLLBACK")
-                .map_err(|e| format!("ROLLBACK failed: {e}"))?;
-            Err(match e {
-                rusqlite::Error::SqliteFailure(code, Some(m)) => {
-                    format!("[{}] {}", code.extended_code, m)
-                }
-                other => format!("[?] {other}"),
-            })
-        }
-    }
-}
-
-fn map_err(raw: &str) -> Option<StoreError> {
-    let m = raw.split_once("] ")?.1;
-    if m.starts_with("INVARIANT:") {
-        Some(StoreError::InvariantViolation(m.to_string()))
-    } else if m.starts_with("CONFLICT:") {
-        Some(StoreError::ClaimConflict(m.to_string()))
-    } else if m.starts_with("NOT_FOUND:") {
-        Some(StoreError::NotFound(m.to_string()))
-    } else {
-        None
+        } => store
+            .transfer_claim(
+                now,
+                parse_claim(old_claim_id),
+                new_holder,
+                *new_expires_at,
+                parse_claim(new_claim_id),
+            )
+            .map(|id| id.0),
     }
 }
 
@@ -604,112 +771,112 @@ fn op_name(op: &WriteOp) -> &'static str {
     }
 }
 
-fn open_db(schema: &str, disk: Option<&str>) -> Connection {
-    let c = match disk {
-        Some(p) => {
-            let _ = std::fs::remove_file(p);
-            let _ = std::fs::remove_file(format!("{p}-wal"));
-            let _ = std::fs::remove_file(format!("{p}-shm"));
-            Connection::open(p).expect("open")
-        }
-        None => Connection::open_in_memory().expect("open"),
-    };
-    c.set_prepared_statement_cache_capacity(64);
+fn wipe(path: &str) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(format!("{path}-wal"));
+    let _ = std::fs::remove_file(format!("{path}-shm"));
+}
+
+fn apply_schema(path: &str, schema: &str) {
+    wipe(path);
+    let c = Connection::open(path).expect("open");
     c.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
-    if disk.is_some() {
-        let _: String = c
-            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
-            .expect("wal");
-        c.execute_batch("PRAGMA synchronous = OFF;").expect("sync");
-    }
+    let _: String = c
+        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+        .expect("wal");
     c.execute_batch(&format!("BEGIN IMMEDIATE;\n{schema}\nCOMMIT;"))
         .expect("schema");
-    c
+}
+
+struct Session {
+    store: GraphStore,
+    raw: Option<Connection>,
+}
+
+fn open_session(schema: &str, disk: Option<&str>) -> Session {
+    if schema == SCHEMA {
+        if let Some(path) = disk {
+            wipe(path);
+            let store = GraphStore::open(path).expect("open");
+            let raw = Connection::open(path).expect("raw");
+            Session {
+                store,
+                raw: Some(raw),
+            }
+        } else {
+            Session {
+                store: GraphStore::open_in_memory().expect("open"),
+                raw: None,
+            }
+        }
+    } else {
+        let path = disk
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}/mut-{}.db", db_dir(), std::process::id()));
+        apply_schema(&path, schema);
+        let store = GraphStore::open(&path).expect("open mutated");
+        let raw = Connection::open(&path).expect("raw");
+        Session {
+            store,
+            raw: Some(raw),
+        }
+    }
+}
+
+fn snapshot(session: &Session, s: &GraphState) -> String {
+    let mut problem = diff_reads(&session.store, s);
+    if let Some(raw) = &session.raw {
+        problem.push_str(&diff_full(&db_full(raw), &oracle_full(s)));
+    }
+    problem
 }
 
 fn step_both(
-    c: &Connection,
+    session: &mut Session,
     s: &mut GraphState,
     now: i64,
     op: &WriteOp,
     st: &mut Stats,
 ) -> Option<String> {
     st.steps += 1;
-    let before_counts = table_counts(c);
-    let sql_r = apply_sql(c, now, op);
+    let before_clock = session.store.last_recorded_at().ok();
+    let store_r = apply_store(&mut session.store, now, op);
     let ora_r = oracle::step(s, now, op.clone());
     let mut problem = String::new();
-    let mut applied = false;
-    match (&sql_r, ora_r) {
+    match (&store_r, ora_r) {
         (Ok(eid), Ok((oeid, next))) => {
-            applied = true;
             st.ok += 1;
             *st.ok_by_op.entry(op_name(op)).or_default() += 1;
             if *eid != oeid {
-                problem.push_str(&format!("  event id: sqlite {eid} oracle {oeid}\n"));
+                problem.push_str(&format!("  event id: store {eid} oracle {oeid}\n"));
             }
             *s = next;
         }
-        (Err(raw), Err(oe)) => {
+        (Err(se), Err(oe)) => {
             st.err += 1;
             *st.msgs.entry(oe.to_string()).or_default() += 1;
-            if table_counts(c) != before_counts {
-                problem.push_str("  rejected op changed row counts\n");
+            if session.store.last_recorded_at().ok() != before_clock {
+                problem.push_str("  rejected op moved the clock\n");
             }
-            match map_err(raw) {
-                None => problem.push_str(&format!(
-                    "  unprefixed sqlite error {raw:?}, oracle {oe:?}\n"
-                )),
-                Some(se) => {
-                    if !raw.starts_with("[1811] ") {
-                        problem.push_str(&format!("  unexpected extended code: {raw}\n"));
-                    }
-                    if se != oe {
-                        problem
-                            .push_str(&format!("  error differs: sqlite {se:?} oracle {oe:?}\n"));
-                    }
-                }
+            let mapped = as_oracle_error(se.clone());
+            if mapped != oe {
+                problem.push_str(&format!("  error differs: store {se:?} oracle {oe:?}\n"));
             }
         }
         (Ok(eid), Err(oe)) => {
-            problem.push_str(&format!("  sqlite Ok({eid}) but oracle Err({oe:?})\n"));
+            problem.push_str(&format!("  store Ok({eid}) but oracle Err({oe:?})\n"));
         }
-        (Err(raw), Ok((oeid, next))) => {
-            problem.push_str(&format!("  sqlite Err({raw}) but oracle Ok({oeid})\n"));
+        (Err(se), Ok((oeid, next))) => {
+            problem.push_str(&format!("  store Err({se:?}) but oracle Ok({oeid})\n"));
             *s = next;
         }
     }
-    let d = diff_full(&db_full(c), &oracle_full(s));
-    problem.push_str(&d);
-    if applied {
-        problem.push_str(&diff_reads(c, s));
-    }
+    problem.push_str(&snapshot(session, s));
     if problem.is_empty() {
         None
     } else {
         Some(problem)
     }
-}
-
-fn table_counts(c: &Connection) -> [i64; 7] {
-    let mut st = c
-        .prepare_cached(
-            "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM vocabulary), (SELECT COUNT(*) FROM vocabulary_retirements), \
-             (SELECT COUNT(*) FROM nodes), (SELECT COUNT(*) FROM edges), (SELECT COUNT(*) FROM claims), (SELECT COALESCE(MAX(event_id),0) FROM events)",
-        )
-        .expect("prep");
-    st.query_row([], |r| {
-        Ok([
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-            r.get(6)?,
-        ])
-    })
-    .expect("counts")
 }
 
 struct Pools {
@@ -745,7 +912,9 @@ fn pools(weird: bool, rng: &mut Rng) -> Pools {
             edges: (0..ne).map(|i| format!("e{i}")).collect(),
             kinds,
             holders: sv(&["alice", "bob", "carol"]),
-            claims: (0..nc).map(|i| format!("c{i}")).collect(),
+            claims: (0..nc)
+                .map(|i| Uuid::from_u128(i as u128 + 1).to_string())
+                .collect(),
             values: vec![
                 None,
                 Some("v".into()),
@@ -756,10 +925,26 @@ fn pools(weird: bool, rng: &mut Rng) -> Pools {
     } else {
         Pools {
             nodes: sv(&[
-                "", "a", "A", "a ", "1", "1.0", "01", "a\0b", "a\0", "\u{e9}", "e\u{301}",
-                "retired", "%", "_", "n'x", "NULL",
+                "",
+                "a",
+                "A",
+                "a ",
+                "1",
+                "1.0",
+                "01",
+                "a\0b",
+                "a\0",
+                "\u{e9}",
+                "e\u{301}",
+                "retired",
+                "%",
+                "_",
+                "n'x",
+                "NULL",
+                "\u{1F600}",
+                " ",
             ]),
-            edges: sv(&["", "e", "E", "1", "1e0", "e\0", "retired", "\u{1F600}"]),
+            edges: sv(&["", "e", "E", "1", "1e0", "e\0", "retired", "\u{1F600}", "%"]),
             kinds: sv(&[
                 oracle::K_RETIRED,
                 oracle::K_LEASE,
@@ -785,11 +970,14 @@ fn pools(weird: bool, rng: &mut Rng) -> Pools {
                 "1",
                 "k\u{e9}",
                 "retire\u{64}\0x",
+                "%",
+                "_",
+                "k'x",
             ]),
-            holders: sv(&["", "h", "H", "h\0", "1"]),
-            claims: sv(&[
-                "", "c", "C", "c ", "1", "1.0", "c\0", "c\0d", "lease", "retired",
-            ]),
+            holders: sv(&["", "h", "H", "h\0", "1", " ", "\u{1F600}"]),
+            claims: (0..10)
+                .map(|i| Uuid::from_u128(0x100 + i as u128).to_string())
+                .collect(),
             values: vec![
                 None,
                 Some(String::new()),
@@ -798,6 +986,9 @@ fn pools(weird: bool, rng: &mut Rng) -> Pools {
                 Some("x\0y".into()),
                 Some("\u{e9}".into()),
                 Some("z".repeat(3000)),
+                Some("'".into()),
+                Some("%_".into()),
+                Some("\u{1F600}".into()),
             ],
         }
     }
@@ -856,7 +1047,7 @@ fn gen_op(
             rng.pick(&p.claims).clone()
         } else {
             *fresh += 1;
-            format!("f{}", *fresh)
+            Uuid::from_u128(0xF000 + u128::from(*fresh)).to_string()
         }
     };
     match rng.below(100) {
@@ -947,47 +1138,46 @@ fn gen_now(rng: &mut Rng, last: i64, extreme: bool) -> i64 {
     }
 }
 
-fn run_seed(
+struct SeedRun<'a> {
     seed: u64,
     seqs: u64,
     max_len: u64,
     weird: bool,
     disk: Option<String>,
-    schema: &str,
-) -> Stats {
+    schema: &'a str,
+}
+
+fn run_seed(job: SeedRun<'_>) -> Stats {
     let mut st = Stats::default();
-    let mut rng = Rng(seed.wrapping_mul(0xD1B54A32D192ED03) ^ 0xABCDEF);
-    for seq in 0..seqs {
-        let c = open_db(schema, disk.as_deref());
-        let t0: i64 = c
-            .query_row("SELECT recorded_at FROM event_clock", [], |r| r.get(0))
-            .expect("t0");
+    let mut rng = Rng(job.seed.wrapping_mul(0xD1B54A32D192ED03) ^ 0xABCDEF);
+    for seq in 0..job.seqs {
+        let mut session = open_session(job.schema, job.disk.as_deref());
+        let t0 = session.store.last_recorded_at().expect("t0");
         let mut s = GraphState::init(t0);
-        let p = pools(weird, &mut rng);
-        let len = rng.range((max_len / 4).max(1) as i64, max_len as i64) as u64;
+        let p = pools(job.weird, &mut rng);
+        let len = rng.range((job.max_len / 4).max(1) as i64, job.max_len as i64) as u64;
         let extreme = rng.chance(10);
         let bias = rng.chance(50);
         let mut fresh = 0u64;
         let mut hist: Vec<(i64, WriteOp)> = Vec::new();
-        if let Some(d) = {
-            let d = diff_full(&db_full(&c), &oracle_full(&s));
-            if d.is_empty() { None } else { Some(d) }
-        } {
+        let d = snapshot(&session, &s);
+        if !d.is_empty() {
             st.mismatch_count += 1;
             st.mismatches
-                .push(format!("seed {seed} seq {seq}: INIT mismatch\n{d}"));
+                .push(format!("seed {} seq {seq}: INIT mismatch\n{d}", job.seed));
             continue;
         }
         if rng.chance(80) {
             let warm = ["node", "link"].map(|k| WriteOp::AddKind { kind: k.into() });
             let probs: Vec<String> = warm
                 .iter()
-                .filter_map(|op| step_both(&c, &mut s, t0, op, &mut st))
+                .filter_map(|op| step_both(&mut session, &mut s, t0, op, &mut st))
                 .collect();
             if !probs.is_empty() {
                 st.mismatch_count += 1;
                 st.mismatches.push(format!(
-                    "seed {seed} seq {seq}: WARM-UP mismatch\n{}",
+                    "seed {} seq {seq}: WARM-UP mismatch\n{}",
+                    job.seed,
                     probs.join("\n")
                 ));
                 continue;
@@ -999,7 +1189,7 @@ fn run_seed(
             let next_rec = oracle::max_ts(last, now);
             let op = gen_op(&mut rng, &p, &s, next_rec, &mut fresh, bias);
             hist.push((now, op.clone()));
-            if let Some(prob) = step_both(&c, &mut s, now, &op, &mut st) {
+            if let Some(prob) = step_both(&mut session, &mut s, now, &op, &mut st) {
                 st.mismatch_count += 1;
                 if st.mismatches.len() < 12 {
                     let tail: Vec<String> = hist
@@ -1007,7 +1197,8 @@ fn run_seed(
                         .map(|(n, o)| format!("    now={} (t0{:+}) {:?}", n, n.wrapping_sub(t0), o))
                         .collect();
                     st.mismatches.push(format!(
-                        "seed {seed} seq {seq} step {i} (t0={t0}):\n{prob}  history ({} ops):\n{}",
+                        "seed {} seq {seq} step {i} (t0={t0}):\n{prob}  history ({} ops):\n{}",
+                        job.seed,
                         hist.len(),
                         tail.join("\n")
                     ));
@@ -1019,24 +1210,32 @@ fn run_seed(
     st
 }
 
-fn run_parallel(
+struct ParallelRun<'a> {
     seed0: u64,
     nseeds: u64,
     seqs: u64,
     max_len: u64,
     weird: bool,
     disk: bool,
-    schema: &str,
+    schema: &'a str,
     threads: usize,
-) -> Stats {
+}
+
+fn run_parallel(job: ParallelRun<'_>) -> Stats {
     let total = Arc::new(Mutex::new(Stats::default()));
-    let next = Arc::new(Mutex::new(seed0));
-    let schema: Arc<String> = Arc::new(schema.to_string());
+    let next = Arc::new(Mutex::new(job.seed0));
+    let schema: Arc<String> = Arc::new(job.schema.to_string());
     let mut hs = Vec::new();
-    for t in 0..threads {
+    for t in 0..job.threads {
         let total = total.clone();
         let next = next.clone();
         let schema = schema.clone();
+        let seed0 = job.seed0;
+        let nseeds = job.nseeds;
+        let seqs = job.seqs;
+        let max_len = job.max_len;
+        let weird = job.weird;
+        let disk = job.disk;
         hs.push(std::thread::spawn(move || {
             loop {
                 let seed = {
@@ -1047,12 +1246,19 @@ fn run_parallel(
                     *n += 1;
                     *n - 1
                 };
-                let d = if disk {
+                let d = if disk || schema.as_str() != SCHEMA {
                     Some(format!("{}/p{}-t{t}.db", db_dir(), std::process::id()))
                 } else {
                     None
                 };
-                let st = run_seed(seed, seqs, max_len, weird, d, &schema);
+                let st = run_seed(SeedRun {
+                    seed,
+                    seqs,
+                    max_len,
+                    weird,
+                    disk: d,
+                    schema: &schema,
+                });
                 total.lock().expect("lock").merge(st);
             }
         }));
@@ -1196,16 +1402,16 @@ fn hand(schema: &str) -> Stats {
         node_id: nid.into(),
         holder: h.into(),
         expires_at: exp,
-        claim_id: cid.into(),
+        claim_id: claim_uuid(cid),
     };
     let ret = |cid: &str| RetireClaim {
-        claim_id: cid.into(),
+        claim_id: claim_uuid(cid),
     };
     let tr = |old: &str, h: &str, exp: i64, new: &str| TransferClaim {
-        old_claim_id: old.into(),
+        old_claim_id: claim_uuid(old),
         new_holder: h.into(),
         new_expires_at: exp,
-        new_claim_id: new.into(),
+        new_claim_id: claim_uuid(new),
     };
     let ak = |k: &str| AddKind { kind: k.into() };
     let rk = |k: &str| RetireKind { kind: k.into() };
@@ -1562,11 +1768,9 @@ fn hand(schema: &str) -> Stats {
     let mut st = Stats::default();
     for (name, ops) in cases {
         for disk in [false, true] {
-            let p = &format!("{}/hand.db.{}", db_dir(), std::process::id());
-            let c = open_db(schema, if disk { Some(p) } else { None });
-            let t0: i64 = c
-                .query_row("SELECT recorded_at FROM event_clock", [], |r| r.get(0))
-                .expect("t0");
+            let p = format!("{}/hand.db.{}", db_dir(), std::process::id());
+            let mut session = open_session(schema, if disk { Some(&p) } else { None });
+            let t0 = session.store.last_recorded_at().expect("t0");
             let mut s = GraphState::init(t0);
             let mut trace = Vec::new();
             for (i, (t, mk)) in ops.iter().enumerate() {
@@ -1576,7 +1780,7 @@ fn hand(schema: &str) -> Stats {
                 };
                 let op = mk(t0);
                 let before = s.clone();
-                let r = step_both(&c, &mut s, now, &op, &mut st);
+                let r = step_both(&mut session, &mut s, now, &op, &mut st);
                 let res = oracle::step(&before, now, op.clone()).map(|x| x.0);
                 trace.push(format!("    [{i}] now={now} {op:?} -> oracle {res:?}"));
                 if let Some(prob) = r {
@@ -1598,6 +1802,8 @@ fn hand(schema: &str) -> Stats {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let store = GraphStore::open_in_memory().expect("open");
+    let _ = store.vocabulary().expect("vocabulary");
     let c = Connection::open_in_memory().expect("open");
     let ver: String = c
         .query_row("SELECT sqlite_version()", [], |r| r.get(0))
@@ -1607,8 +1813,7 @@ fn main() {
         SCHEMA.lines().count()
     );
     assert_eq!(ver, "3.55.0", "expected bundled SQLite 3.55.0");
-    check_reads_match_store();
-    let _ = uuid::Uuid::new_v4();
+    let _ = Uuid::new_v4();
     std::fs::create_dir_all(db_dir()).expect("mkdir");
     let threads = std::env::var("THREADS")
         .ok()
@@ -1639,16 +1844,16 @@ fn main() {
         }
         Some("fuzz") => {
             let mode = args.get(6).map(|s| s.as_str()).unwrap_or("plain");
-            let st = run_parallel(
-                geti(2, 1),
-                geti(3, 16),
-                geti(4, 1000),
-                geti(5, 80),
-                mode.contains("weird"),
-                mode.contains("disk"),
-                sch,
+            let st = run_parallel(ParallelRun {
+                seed0: geti(2, 1),
+                nseeds: geti(3, 16),
+                seqs: geti(4, 1000),
+                max_len: geti(5, 80),
+                weird: mode.contains("weird"),
+                disk: mode.contains("disk"),
+                schema: sch,
                 threads,
-            );
+            });
             report(
                 &format!(
                     "fuzz mode={mode} seeds={}..+{} seqs/seed={} max_len={}",
@@ -1669,10 +1874,19 @@ fn main() {
                     sch.matches(from).count()
                 );
                 let m = sch.replacen(from, to, 1);
-                let mut st = run_parallel(9000, 16, geti(2, 100), 80, false, false, &m, threads);
+                let mut st = run_parallel(ParallelRun {
+                    seed0: 9000,
+                    nseeds: 16,
+                    seqs: geti(2, 100),
+                    max_len: 80,
+                    weird: false,
+                    disk: false,
+                    schema: &m,
+                    threads,
+                });
                 let hst = hand(&m);
                 let hand_caught = hst.mismatch_count;
-                st.mismatches.truncate(0);
+                st.mismatches.clear();
                 println!(
                     "mutation '{name}': fuzz steps={} mismatching sequences={} ; hand cases caught={}  => {}",
                     st.steps,
