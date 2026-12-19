@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
-use flygraph_core::{GraphStore, StoreError, Uuid};
+use flygraph_core::{GraphStore, NodeRow, StoreError, Uuid};
 use rusqlite::{Connection, ErrorCode};
 
 const TABLES: [&str; 6] = [
@@ -18,7 +18,48 @@ const RACED_FILES: usize = 25;
 const WRITERS: usize = 8;
 const WRITES_EACH: usize = 100;
 const CONTESTED_NODES: usize = 40;
-const LOCK_WAITS: usize = 20;
+const REQUIRED_OBJECTS: [&str; 40] = [
+    "events",
+    "vocabulary",
+    "vocabulary_retirements",
+    "nodes",
+    "edges",
+    "claims",
+    "nodes_by_id",
+    "edges_by_id",
+    "edges_by_src",
+    "edges_by_dst",
+    "claims_by_node",
+    "claims_by_event",
+    "vocabulary_by_event",
+    "vocabulary_retirements_by_event",
+    "vocabulary_version",
+    "active_vocabulary",
+    "active_nodes",
+    "active_edges",
+    "event_clock",
+    "unretired_leases",
+    "active_claims",
+    "events_no_update",
+    "events_no_delete",
+    "vocabulary_no_update",
+    "vocabulary_no_delete",
+    "vocabulary_retirements_no_update",
+    "vocabulary_retirements_no_delete",
+    "nodes_no_update",
+    "nodes_no_delete",
+    "edges_no_update",
+    "edges_no_delete",
+    "claims_no_update",
+    "claims_no_delete",
+    "events_guard",
+    "vocabulary_guard",
+    "vocabulary_retirements_guard",
+    "nodes_guard",
+    "edges_guard",
+    "claims_lease_guard",
+    "claims_retire_guard",
+];
 
 struct TempDir(PathBuf);
 
@@ -570,19 +611,6 @@ fn concurrent_first_opens_create_one_store() {
     }
 }
 
-fn waiting_for_lock<T>(mut write: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
-    let mut result = write();
-    for _ in 0..LOCK_WAITS {
-        match &result {
-            Err(StoreError::Storage(message)) if message == "STORAGE: database is locked" => {
-                result = write();
-            }
-            _ => break,
-        }
-    }
-    result
-}
-
 fn write_and_contend(path: &Path, writer: usize, start: &Barrier) -> (Vec<i64>, usize) {
     let mut store = GraphStore::open(path).expect("open");
     let mut event_ids = Vec::new();
@@ -590,15 +618,15 @@ fn write_and_contend(path: &Path, writer: usize, start: &Barrier) -> (Vec<i64>, 
     start.wait();
     for i in 0..WRITES_EACH {
         let node = format!("w{writer}-{i}");
-        let written = waiting_for_lock(|| store.record_node(2, &node, "node", Some("v")));
-        event_ids.push(written.expect("concurrent write").0);
+        let written = store
+            .record_node(2, &node, "node", Some("v"))
+            .expect("concurrent write");
+        event_ids.push(written.0);
         if i >= CONTESTED_NODES {
             continue;
         }
         let job = format!("job{i}");
-        let claimed =
-            waiting_for_lock(|| store.acquire_claim(2, &job, "worker", 1000, Uuid::new_v4()));
-        match claimed {
+        match store.acquire_claim(2, &job, "worker", 1000, Uuid::new_v4()) {
             Ok(event_id) => {
                 event_ids.push(event_id.0);
                 won += 1;
@@ -657,4 +685,264 @@ fn concurrent_writers_are_serialized() {
         scalar(&conn, "SELECT COUNT(*) FROM events"),
         seeded + appended
     );
+}
+
+fn schema_names(conn: &Connection) -> Vec<String> {
+    let mut statement = conn
+        .prepare("SELECT name FROM sqlite_schema ORDER BY name")
+        .expect("schema names");
+    let rows = statement
+        .query_map([], |row| row.get(0))
+        .expect("schema rows");
+    rows.map(|row| row.expect("name")).collect()
+}
+
+fn stamp_format_five(path: &Path) {
+    raw(path)
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 5")
+        .expect("stamp format 5");
+}
+
+fn refused_intact(path: &Path) -> StoreError {
+    let before_names = schema_names(&raw(path));
+    let before_stamp = (
+        scalar(&raw(path), "PRAGMA application_id"),
+        scalar(&raw(path), "PRAGMA user_version"),
+    );
+    let error = GraphStore::open(path).expect_err("must not open");
+    assert!(
+        matches!(error, StoreError::Storage(_)),
+        "{path:?}: {error:?}"
+    );
+    let conn = raw(path);
+    assert_eq!(schema_names(&conn), before_names);
+    assert_eq!(
+        (
+            scalar(&conn, "PRAGMA application_id"),
+            scalar(&conn, "PRAGMA user_version"),
+        ),
+        before_stamp
+    );
+    error
+}
+
+#[test]
+fn open_refuses_a_format_five_stamp_with_no_schema_objects() {
+    let dir = TempDir::new();
+    let path = dir.db();
+    stamp_format_five(&path);
+    assert_eq!(scalar(&raw(&path), "SELECT COUNT(*) FROM sqlite_schema"), 0);
+    let error = refused_intact(&path);
+    assert!(
+        matches!(&error, StoreError::Storage(message) if message.contains("missing schema objects")),
+        "{error:?}"
+    );
+    assert!(!path.with_extension("db-wal").exists());
+}
+
+#[test]
+fn open_refuses_a_format_five_store_missing_a_table() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let conn = raw(&dir.db());
+    conn.pragma_update(None, "foreign_keys", "OFF")
+        .expect("fk off");
+    conn.execute_batch("DROP TABLE claims").expect("drop table");
+    drop(conn);
+    let error = refused_intact(&dir.db());
+    assert!(
+        matches!(&error, StoreError::Storage(message) if message.contains("missing schema objects")),
+        "{error:?}"
+    );
+    assert!(
+        !schema_names(&raw(&dir.db()))
+            .iter()
+            .any(|name| name == "claims")
+    );
+}
+
+#[test]
+fn open_refuses_a_format_five_store_with_dropped_triggers() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    raw(&dir.db())
+        .execute_batch("DROP TRIGGER events_guard; DROP TRIGGER nodes_no_update")
+        .expect("drop triggers");
+    let error = refused_intact(&dir.db());
+    assert!(
+        matches!(&error, StoreError::Storage(message) if message.contains("missing schema objects")),
+        "{error:?}"
+    );
+    let names = schema_names(&raw(&dir.db()));
+    assert!(!names.iter().any(|name| name == "events_guard"));
+    assert!(!names.iter().any(|name| name == "nodes_no_update"));
+}
+
+#[test]
+fn open_accepts_a_complete_format_five_store() {
+    let dir = TempDir::new();
+    populate(&dir.db());
+    let names = schema_names(&raw(&dir.db()));
+    for object in REQUIRED_OBJECTS {
+        assert!(names.iter().any(|name| name == object), "{object}");
+    }
+    let store = GraphStore::open(dir.db()).expect("re-open");
+    assert_eq!(store.vocabulary().expect("vocabulary").version, 6);
+}
+
+fn cells(rows: &[NodeRow]) -> Vec<(&str, &str)> {
+    rows.iter()
+        .map(|row| (row.node_id.as_str(), row.kind.as_str()))
+        .collect()
+}
+
+#[test]
+fn kind_filters_cover_duplicates_overlap_and_special_characters() {
+    let mut store = GraphStore::open_in_memory().expect("open");
+    let special = [
+        "task",
+        "done",
+        "n'x",
+        "a\\b",
+        "say \"hi\"",
+        "k\né",
+        "tab\there",
+        "nul\0kind",
+        "back\u{0008}space",
+    ];
+    for kind in special {
+        store.add_kind(1, kind).expect(kind);
+    }
+    store.record_node(2, "a", "task", None).expect("a task");
+    store.record_node(3, "a", "done", None).expect("a done");
+    store.record_node(4, "b", "task", None).expect("b task");
+    store.record_node(5, "c", "n'x", None).expect("quote");
+    store.record_node(6, "d", "a\\b", None).expect("slash");
+    store
+        .record_node(7, "e", "say \"hi\"", None)
+        .expect("quoted");
+    store.record_node(8, "f", "k\né", None).expect("unicode");
+    store
+        .record_node(9, "g", "tab\there", None)
+        .expect("control");
+    store.record_node(10, "h", "nul\0kind", None).expect("nul");
+    store
+        .record_node(11, "i", "back\u{0008}space", None)
+        .expect("backspace");
+
+    let duplicated = store
+        .nodes_by_kinds(&["task", "task"], &[], u32::MAX)
+        .expect("duplicates");
+    assert_eq!(
+        cells(&duplicated),
+        [("b", "task"), ("a", "done"), ("a", "task")]
+    );
+    let duplicated_none = store
+        .nodes_by_kinds(&["task"], &["done", "done"], u32::MAX)
+        .expect("none duplicates");
+    assert_eq!(cells(&duplicated_none), [("b", "task")]);
+    assert!(
+        store
+            .nodes_by_kinds(&["task"], &["task"], u32::MAX)
+            .expect("overlap")
+            .is_empty()
+    );
+    assert!(
+        store
+            .unclaimed_nodes(&["task", "done"], &["task"], 11, u32::MAX)
+            .expect("overlap unclaimed")
+            .is_empty()
+    );
+
+    for (kind, node) in [
+        ("n'x", "c"),
+        ("a\\b", "d"),
+        ("say \"hi\"", "e"),
+        ("k\né", "f"),
+        ("tab\there", "g"),
+        ("nul\0kind", "h"),
+        ("back\u{0008}space", "i"),
+    ] {
+        let matched = store.nodes_by_kinds(&[kind], &[], u32::MAX).expect(kind);
+        assert_eq!(matched.len(), 1, "{kind:?}");
+        assert_eq!(matched[0].node_id, node);
+        let unclaimed = store
+            .unclaimed_nodes(&[kind], &[], 11, u32::MAX)
+            .expect(kind);
+        assert_eq!(unclaimed[0].node_id, node);
+    }
+}
+
+#[test]
+fn kind_filters_accept_more_than_the_statement_cache_and_expr_depth() {
+    let mut store = GraphStore::open_in_memory().expect("open");
+    store.add_kind(1, "task").expect("task");
+    store.record_node(2, "a", "task", None).expect("node");
+    let wide: Vec<String> = (0..65).map(|i| format!("ghost-{i}")).collect();
+    let deeper: Vec<String> = (0..1001).map(|i| format!("missing-{i}")).collect();
+    let wide_refs: Vec<&str> = wide.iter().map(String::as_str).collect();
+    let deep_refs: Vec<&str> = deeper.iter().map(String::as_str).collect();
+    assert!(
+        store
+            .nodes_by_kinds(&wide_refs, &[], u32::MAX)
+            .expect("wide all_of")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .nodes_by_kinds(&["task"], &wide_refs, u32::MAX)
+            .expect("wide none_of")
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .nodes_by_kinds(&deep_refs, &[], u32::MAX)
+            .expect("deep all_of")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .unclaimed_nodes(&["task"], &deep_refs, 2, u32::MAX)
+            .expect("deep none_of")
+            .len(),
+        1
+    );
+    let repeated = vec!["task"; 1001];
+    assert_eq!(
+        store
+            .nodes_by_kinds(&repeated, &deep_refs, u32::MAX)
+            .expect("deep duplicates")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn writer_waits_out_a_held_immediate_lock() {
+    let dir = TempDir::new();
+    let path = dir.db();
+    let mut setup = GraphStore::open(&path).expect("open");
+    setup.add_kind(1, "node").expect("add_kind");
+    drop(setup);
+    let mut store = GraphStore::open(&path).expect("open");
+    let holder = raw(&path);
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold write lock");
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            start.wait();
+            store
+                .record_node(2, "a", "node", None)
+                .expect("write after wait");
+        });
+        start.wait();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        holder.execute_batch("COMMIT").expect("release");
+        writer.join().expect("writer thread");
+    });
+    let store = GraphStore::open(&path).expect("re-open");
+    assert_eq!(store.active_node("a").expect("node").len(), 1);
 }
