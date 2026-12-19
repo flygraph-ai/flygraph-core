@@ -441,6 +441,20 @@ fn open_caught(path: &Path) -> Result<GraphStore, StoreError> {
     }
 }
 
+fn assert_prefix_reads(store: &GraphStore, original: &[(i64, i64, Vec<u8>)]) {
+    let recovered = snapshot_log(store);
+    assert!(
+        is_prefix(original, &recovered),
+        "recovered history is not a prefix"
+    );
+    assert!(
+        user_events(original) == 0 || user_events(&recovered) > 0,
+        "recovered store lost every user event"
+    );
+    let graph = replay(store);
+    check_reads(store, &graph);
+}
+
 fn assert_recovered(path: &Path, original: &[(i64, i64, Vec<u8>)]) {
     match open_caught(path) {
         Err(StoreError::Storage(_))
@@ -448,18 +462,39 @@ fn assert_recovered(path: &Path, original: &[(i64, i64, Vec<u8>)]) {
         | Err(StoreError::ClaimConflict(_))
         | Err(StoreError::NotFound(_)) => {}
         Err(other) => panic!("unexpected error {other:?}"),
+        Ok(store) => assert_prefix_reads(&store, original),
+    }
+}
+
+fn assert_dropped_wal(
+    path: &Path,
+    checkpointed: &[(i64, i64, Vec<u8>)],
+    original: &[(i64, i64, Vec<u8>)],
+) {
+    let store = GraphStore::open(path).expect("dropped wal recovers checkpoint");
+    let recovered = snapshot_log(&store);
+    assert_eq!(recovered, checkpointed);
+    assert!(is_prefix(original, &recovered));
+    assert!(user_events(&recovered) > 0);
+    check_reads(&store, &replay(&store));
+}
+
+fn assert_wal_corrupt(
+    path: &Path,
+    checkpointed: &[(i64, i64, Vec<u8>)],
+    original: &[(i64, i64, Vec<u8>)],
+) {
+    match open_caught(path) {
+        Err(StoreError::Storage(_)) => {}
+        Err(other) => panic!("unexpected wal fault error {other:?}"),
         Ok(store) => {
             let recovered = snapshot_log(&store);
+            assert!(is_prefix(original, &recovered));
             assert!(
-                is_prefix(original, &recovered),
-                "recovered history is not a prefix"
+                is_prefix(&recovered, checkpointed),
+                "checkpointed user history was lost"
             );
-            assert!(
-                user_events(original) == 0 || user_events(&recovered) > 0,
-                "recovered store lost every user event"
-            );
-            let graph = replay(&store);
-            check_reads(&store, &graph);
+            assert_prefix_reads(&store, original);
         }
     }
 }
@@ -470,6 +505,41 @@ fn copy_live(src: &Path, dst: &Path) {
     if wal.exists() {
         fs::copy(&wal, sidecar(dst, "-wal")).expect("copy wal");
     }
+}
+
+fn assert_live_wal(path: &Path) {
+    let wal = sidecar(path, "-wal");
+    assert!(wal.exists(), "expected live -wal at {}", wal.display());
+    assert!(
+        fs::metadata(&wal).expect("wal metadata").len() > 0,
+        "expected non-empty -wal"
+    );
+}
+
+type EventLog = Vec<(i64, i64, Vec<u8>)>;
+
+fn prepare_live_wal(path: &Path, events: usize) -> (GraphStore, EventLog, EventLog) {
+    let seeded = populate(path, events.max(10), false);
+    drop(seeded);
+    checkpoint(path);
+    let checkpointed = snapshot_log(&GraphStore::open(path).expect("checkpointed open"));
+    assert!(user_events(&checkpointed) > 0);
+    let mut store = GraphStore::open(path).expect("reopen for wal writes");
+    for i in 0..6 {
+        store
+            .record_node(9, &format!("wal{i}"), "node", Some("w"))
+            .expect("wal node");
+    }
+    assert_live_wal(path);
+    let original = snapshot_log(&store);
+    (store, checkpointed, original)
+}
+
+fn is_wal_fault(fault: &Fault) -> bool {
+    matches!(
+        fault,
+        Fault::WalTruncate { .. } | Fault::WalFlip { .. } | Fault::DropShm | Fault::DropWal
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -544,15 +614,9 @@ fn zero_header(path: &Path) {
 
 fn truncate_wal(live: &Path, path: &Path, keep: u16) {
     copy_live(live, path);
-    checkpoint(path);
+    assert_live_wal(path);
     let wal = sidecar(path, "-wal");
-    if !wal.exists() {
-        return;
-    }
     let bytes = fs::read(&wal).expect("wal");
-    if bytes.is_empty() {
-        return;
-    }
     let cut = (keep as usize % bytes.len()).max(1);
     fs::write(&wal, &bytes[..cut]).expect("truncate wal");
     let _ = fs::remove_file(sidecar(path, "-shm"));
@@ -560,15 +624,9 @@ fn truncate_wal(live: &Path, path: &Path, keep: u16) {
 
 fn flip_wal(live: &Path, path: &Path, offset: u16) {
     copy_live(live, path);
-    checkpoint(path);
+    assert_live_wal(path);
     let wal = sidecar(path, "-wal");
-    if !wal.exists() {
-        return;
-    }
     let mut bytes = fs::read(&wal).expect("wal");
-    if bytes.is_empty() {
-        return;
-    }
     let index = offset as usize % bytes.len();
     bytes[index] ^= 0xA5;
     fs::write(&wal, bytes).expect("flip wal");
@@ -577,8 +635,8 @@ fn flip_wal(live: &Path, path: &Path, offset: u16) {
 
 fn drop_sidecar(live: &Path, path: &Path, suffix: &str, keep_wal: bool) {
     copy_live(live, path);
+    assert_live_wal(path);
     if suffix == "-wal" {
-        checkpoint(path);
         let _ = fs::remove_file(sidecar(path, "-wal"));
         let _ = fs::remove_file(sidecar(path, "-shm"));
         return;
@@ -671,26 +729,32 @@ proptest! {
     ) {
         let dir = TempDir::new();
         let live = dir.db();
+        let target = dir.0.join("fault.db");
+        if is_wal_fault(&fault) {
+            let (store, checkpointed, original) = prepare_live_wal(&live, events);
+            apply_fault(&target, &live, &fault);
+            match fault {
+                Fault::DropWal => assert_dropped_wal(&target, &checkpointed, &original),
+                Fault::WalTruncate { .. } | Fault::WalFlip { .. } => {
+                    assert_wal_corrupt(&target, &checkpointed, &original);
+                }
+                _ => assert_recovered(&target, &original),
+            }
+            drop(store);
+            return Ok(());
+        }
         let mut store = Some(populate(&live, events, true));
         let original = snapshot_log(store.as_ref().expect("store"));
         if !uncheckpointed {
             drop(store.take());
             checkpoint(&live);
         }
-        let target = dir.0.join("fault.db");
-        if matches!(
-            fault,
-            Fault::WalTruncate { .. } | Fault::WalFlip { .. } | Fault::DropShm | Fault::DropWal
-        ) {
-            apply_fault(&target, &live, &fault);
+        if uncheckpointed {
+            copy_live(&live, &target);
         } else {
-            if uncheckpointed {
-                copy_live(&live, &target);
-            } else {
-                fs::copy(&live, &target).expect("copy");
-            }
-            apply_fault(&target, &live, &fault);
+            fs::copy(&live, &target).expect("copy");
         }
+        apply_fault(&target, &live, &fault);
         if is_refuse_fault(&fault) {
             if matches!(fault, Fault::DropObject { .. } | Fault::UserVersion { .. } | Fault::ApplicationId)
             {

@@ -110,13 +110,13 @@ const SELECT_EVENTS_AFTER: &str = "WITH page AS (SELECT event_id, recorded_at FR
      SELECT * FROM (\
      SELECT p.event_id AS event_id, p.recorded_at AS recorded_at, 'vocabulary' AS source, \
      r.kind AS kind, r.action AS detail, NULL AS extra, NULL AS more, r.version AS version \
-     FROM page p JOIN vocabulary r ON r.event_id = p.event_id \
+     FROM page p CROSS JOIN vocabulary r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'nodes', r.kind, r.node_id, r.value, NULL, NULL \
-     FROM page p JOIN nodes r ON r.event_id = p.event_id \
+     FROM page p CROSS JOIN nodes r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'edges', r.kind, r.edge_id, r.src_node_id, r.dst_node_id, NULL \
-     FROM page p JOIN edges r ON r.event_id = p.event_id \
+     FROM page p CROSS JOIN edges r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'claims', r.kind, r.claim_id, r.node_id, r.holder, r.expires_at \
-     FROM page p JOIN claims r ON r.event_id = p.event_id) \
+     FROM page p CROSS JOIN claims r ON r.event_id = p.event_id) \
      ORDER BY event_id ASC, \
      CASE kind WHEN 'flygraph:retired' THEN 0 WHEN 'flygraph:lease' THEN 1 ELSE 2 END ASC, \
      kind ASC, detail ASC";
