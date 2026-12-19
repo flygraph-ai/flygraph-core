@@ -1,0 +1,94 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  comments:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zero-comment check
+        run: python3 .github/zero_comments.py
+  rust:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["1.89", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "${{ matrix.rust }}" --component rustfmt --component clippy
+          rustup default "${{ matrix.rust }}"
+          rustc --version
+          cargo --version
+      - name: Install Lean
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          toolchain=$(tr -d '[:space:]' < lean-toolchain)
+          elan toolchain install "$toolchain"
+          elan default "$toolchain"
+          lean --version
+          case "$toolchain" in
+            leanprover/lean4:v4.37.1) ;;
+            *)
+              printf 'unexpected lean-toolchain %s\n' "$toolchain" >&2
+              exit 1
+              ;;
+          esac
+          lean --version | grep -F "version 4.37.1"
+      - name: cargo check --locked
+        run: cargo check --locked
+      - name: cargo fmt --check
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: |
+          if [ "${{ matrix.rust }}" = "stable" ]; then
+            cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+          else
+            cargo clippy --all-targets -- -D warnings -W clippy::cognitive_complexity
+            cargo clippy --locked -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+          fi
+      - name: cargo test
+        run: cargo test
+      - name: lean model
+        run: |
+          silent() {
+            local out status=0
+            out=$("$@" 2>&1) || status=$?
+            if [ -n "$out" ] || [ "$status" -ne 0 ]; then
+              printf '%s\n' "$out" >&2
+              return 1
+            fi
+          }
+          silent lean tests/flygraph-core.lean
+      - name: cargo package --list
+        run: |
+          cargo package --list | grep -F -x 'src/schema.sql'
+      - name: fuzzer checks
+        run: |
+          cargo check --locked --manifest-path fuzzer/Cargo.toml
+          cargo fmt --check --manifest-path fuzzer/Cargo.toml
+          if [ "${{ matrix.rust }}" = "stable" ]; then
+            cargo clippy --all-targets --manifest-path fuzzer/Cargo.toml -- -D warnings -A clippy::too_many_arguments -A clippy::manual_clear
+          else
+            cargo clippy --all-targets --manifest-path fuzzer/Cargo.toml -- -D warnings -A clippy::too_many_arguments
+          fi
+      - name: benches checks
+        run: |
+          cargo check --locked --manifest-path benches/Cargo.toml
+          cargo fmt --check --manifest-path benches/Cargo.toml
+          if [ "${{ matrix.rust }}" = "stable" ]; then
+            cargo clippy --all-targets --manifest-path benches/Cargo.toml -- -D warnings -A clippy::ptr_arg -A clippy::manual_is_multiple_of
+          else
+            cargo clippy --all-targets --manifest-path benches/Cargo.toml -- -D warnings -A clippy::ptr_arg
+          fi
