@@ -3940,6 +3940,9 @@ theorem recordEdge_endpoint_mismatch_fails (s : GraphState) (now : Timestamp) (x
 def ClaimsOnExistingNodes (s : GraphState) : Prop :=
   ∀ c ∈ s.claims, s.nodeExists c.nodeId = true
 
+def NodesAreNotLeases (s : GraphState) : Prop :=
+  ∀ n ∈ s.nodes, n.kind ≠ kLease
+
 def EdgesAreNotLeases (s : GraphState) : Prop :=
   ∀ e ∈ s.edges, e.kind ≠ kLease
 
@@ -3951,6 +3954,11 @@ theorem init_claimsOnExistingNodes (t0 : Timestamp) :
     ClaimsOnExistingNodes (GraphState.init t0) := by
   intro c hc
   simp [GraphState.init] at hc
+
+theorem init_nodesAreNotLeases (t0 : Timestamp) :
+    NodesAreNotLeases (GraphState.init t0) := by
+  intro n hn
+  simp [GraphState.init] at hn
 
 theorem init_edgesAreNotLeases (t0 : Timestamp) :
     EdgesAreNotLeases (GraphState.init t0) := by
@@ -4033,6 +4041,35 @@ theorem step_preserves_claimsOnExistingNodes
       simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
       rcases hstep with ⟨rfl, rfl⟩
       exact hc
+
+theorem step_preserves_nodesAreNotLeases
+    (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
+    (hn : NodesAreNotLeases s) (hstep : step s now op = .ok (eid, s')) :
+    NodesAreNotLeases s' := by
+  unfold step at hstep
+  cases op with
+  | recordNode nid k val =>
+    dsimp only at hstep
+    split at hstep; · contradiction
+    split at hstep; · contradiction
+    next hlease =>
+      repeat (any_goals (first | contradiction | split at hstep))
+      all_goals
+        simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+        rcases hstep with ⟨rfl, rfl⟩
+        intro n hnm
+        simp only [List.mem_cons] at hnm
+        rcases hnm with rfl | hnm'
+        · intro hk
+          exact hlease (by simp [show k = kLease from hk])
+        · exact hn n hnm'
+  | _ =>
+    dsimp only at hstep
+    repeat (any_goals (first | contradiction | split at hstep))
+    all_goals
+      simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+      rcases hstep with ⟨rfl, rfl⟩
+      exact hn
 
 theorem step_preserves_edgesAreNotLeases
     (s s' : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
@@ -4142,12 +4179,19 @@ theorem step_preserves_edgeEndpointsImmutable
       rcases hstep with ⟨rfl, rfl⟩
       exact hi
 
-theorem reachable_no_node_lease (s : GraphState) (h : Reachable s) :
+theorem reachable_claims_on_existing_nodes (s : GraphState) (h : Reachable s) :
     ClaimsOnExistingNodes s := by
   induction h with
   | init t0 => exact init_claimsOnExistingNodes t0
   | step s s' now op eid _ hstep ih =>
     exact step_preserves_claimsOnExistingNodes s s' now op eid ih hstep
+
+theorem reachable_no_node_lease (s : GraphState) (h : Reachable s) :
+    NodesAreNotLeases s := by
+  induction h with
+  | init t0 => exact init_nodesAreNotLeases t0
+  | step s s' now op eid _ hstep ih =>
+    exact step_preserves_nodesAreNotLeases s s' now op eid ih hstep
 
 theorem reachable_no_edge_lease (s : GraphState) (h : Reachable s) :
     EdgesAreNotLeases s := by
@@ -4155,6 +4199,15 @@ theorem reachable_no_edge_lease (s : GraphState) (h : Reachable s) :
   | init t0 => exact init_edgesAreNotLeases t0
   | step s s' now op eid _ hstep ih =>
     exact step_preserves_edgesAreNotLeases s s' now op eid ih hstep
+
+theorem reachable_retired_no_active_lease (s : GraphState) (_h : Reachable s)
+    (nid : NodeId) (now : Timestamp) (hret : s.nodeRetired nid = true) :
+    s.nodeHasActiveClaim nid now = false := by
+  simp only [GraphState.nodeHasActiveClaim, List.any_eq_false, beq_iff_eq]
+  intro c hc hn
+  have ha := (activeClaims_exact s now c).mp hc
+  rw [hn, hret] at ha
+  exact absurd ha.2.2.2.1 (by decide)
 
 theorem reachable_edge_endpoints_immutable (s : GraphState) (h : Reachable s) :
     EdgeEndpointsImmutable s := by
