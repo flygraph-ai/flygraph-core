@@ -691,3 +691,40 @@ fn fail(error: rusqlite::Error) -> StoreError {
         StoreError::Storage(format!("STORAGE: {error}"))
     }
 }
+
+#[cfg(test)]
+mod live_pragmas {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_db() -> std::path::PathBuf {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("flygraph-s2a-pragma-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("graph.db")
+    }
+
+    fn pragma_i64(conn: &Connection, name: &str) -> i64 {
+        conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+            .expect(name)
+    }
+
+    #[test]
+    fn live_connection_pragmas_match_wal_full_and_busy_timeout() {
+        let path = temp_db();
+        let store = GraphStore::open(&path).expect("open");
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        assert_eq!(mode, "wal");
+        assert_eq!(pragma_i64(&store.conn, "foreign_keys"), 1);
+        assert_eq!(pragma_i64(&store.conn, "synchronous"), 2);
+        assert_eq!(pragma_i64(&store.conn, "busy_timeout"), 5000);
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+}
