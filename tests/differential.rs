@@ -5,7 +5,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use flygraph_core::{
@@ -21,9 +21,7 @@ use proptest::test_runner::{
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use rusqlite::{Connection, OpenFlags};
 
-const LEAN_MODEL: &str = include_str!("flygraph-core.lean");
-const LEAN_TRACE: &str = include_str!("flygraph-core-trace.lean");
-const LEAN_SEQUENCES: usize = 64;
+const LEAN_SEQUENCES: usize = 512;
 const SEED_DIR: &str = "tests/proptest-regressions";
 const SEED_FILE: &str = "tests/proptest-regressions/differential.txt";
 const LEAN_CASE_FILE: &str = "tests/proptest-regressions/lean.txt";
@@ -789,6 +787,10 @@ impl TempDir {
     fn db(&self) -> PathBuf {
         self.0.join("graph.db")
     }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
 impl Drop for TempDir {
@@ -922,63 +924,95 @@ impl StateMachineTest for DiskStoreUnderTest {
     }
 }
 
-fn lean_text(text: &str) -> String {
-    format!("{text:?}")
+fn hex_token(text: &str) -> String {
+    text.as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
-fn lean_op(op: &WriteOp) -> String {
+fn push_hex(out: &mut String, text: &str) {
+    out.push_str(&hex_token(text));
+    out.push('\n');
+}
+
+fn push_kinds(out: &mut String, kinds: &[String]) {
+    push_hex(out, &kinds.len().to_string());
+    for kind in kinds {
+        push_hex(out, kind);
+    }
+}
+
+fn push_value(out: &mut String, value: &Option<String>) {
+    match value {
+        Some(text) => {
+            push_hex(out, "some");
+            push_hex(out, text);
+        }
+        None => push_hex(out, "none"),
+    }
+}
+
+fn push_op(out: &mut String, op: &WriteOp) {
     match op {
-        WriteOp::AddKind { kind } => format!("WriteOp.addKind {}", lean_text(kind)),
-        WriteOp::RetireKind { kind } => format!("WriteOp.retireKind {}", lean_text(kind)),
+        WriteOp::AddKind { kind } => {
+            push_hex(out, "addKind");
+            push_hex(out, kind);
+        }
+        WriteOp::RetireKind { kind } => {
+            push_hex(out, "retireKind");
+            push_hex(out, kind);
+        }
         WriteOp::RecordNode {
             node_id,
             kind,
             value,
-        } => format!(
-            "WriteOp.recordNode {} {} {}",
-            lean_text(node_id),
-            lean_text(kind),
-            value
-                .as_ref()
-                .map_or("none".to_string(), |v| format!("(some {})", lean_text(v)))
-        ),
+        } => {
+            push_hex(out, "recordNode");
+            push_hex(out, node_id);
+            push_hex(out, kind);
+            push_value(out, value);
+        }
         WriteOp::RecordEdge {
             edge_id,
             src,
             dst,
             kind,
-        } => format!(
-            "WriteOp.recordEdge {} {} {} {}",
-            lean_text(edge_id),
-            lean_text(src),
-            lean_text(dst),
-            lean_text(kind)
-        ),
+        } => {
+            push_hex(out, "recordEdge");
+            push_hex(out, edge_id);
+            push_hex(out, src);
+            push_hex(out, dst);
+            push_hex(out, kind);
+        }
         WriteOp::AcquireClaim {
             node_id,
             holder,
             expires_at,
             claim_id,
-        } => format!(
-            "WriteOp.acquireClaim {} {} ({expires_at}) {}",
-            lean_text(node_id),
-            lean_text(holder),
-            lean_text(claim_id)
-        ),
+        } => {
+            push_hex(out, "acquireClaim");
+            push_hex(out, node_id);
+            push_hex(out, holder);
+            push_hex(out, &expires_at.to_string());
+            push_hex(out, claim_id);
+        }
         WriteOp::RetireClaim { claim_id } => {
-            format!("WriteOp.retireClaim {}", lean_text(claim_id))
+            push_hex(out, "retireClaim");
+            push_hex(out, claim_id);
         }
         WriteOp::TransferClaim {
             old_claim_id,
             new_holder,
             new_expires_at,
             new_claim_id,
-        } => format!(
-            "WriteOp.transferClaim {} {} ({new_expires_at}) {}",
-            lean_text(old_claim_id),
-            lean_text(new_holder),
-            lean_text(new_claim_id)
-        ),
+        } => {
+            push_hex(out, "transferClaim");
+            push_hex(out, old_claim_id);
+            push_hex(out, new_holder);
+            push_hex(out, &new_expires_at.to_string());
+            push_hex(out, new_claim_id);
+        }
     }
 }
 
@@ -1014,21 +1048,13 @@ fn render_claim(row: &oracle::ClaimRow) -> String {
     )
 }
 
-fn lean_list(items: &[String]) -> String {
-    let items: Vec<String> = items.iter().map(|item| lean_text(item)).collect();
-    format!("[{}]", items.join(", "))
-}
-
-fn lean_query(query: &Query) -> String {
-    format!(
-        "{{ node := {}, edge := {}, allOf := {}, noneOf := {}, limit := {}, after := {} }}",
-        lean_text(&query.node),
-        lean_text(&query.edge),
-        lean_list(&query.all_of),
-        lean_list(&query.none_of),
-        query.limit,
-        query.after
-    )
+fn push_query(out: &mut String, query: &Query) {
+    push_hex(out, &query.node);
+    push_hex(out, &query.edge);
+    push_kinds(out, &query.all_of);
+    push_kinds(out, &query.none_of);
+    push_hex(out, &query.limit.to_string());
+    push_hex(out, &query.after.to_string());
 }
 
 fn render_vocab(row: &oracle::VocabRow) -> String {
@@ -1151,10 +1177,19 @@ fn render_state(graph: &GraphState, out: &mut Vec<String>) {
     out.push("end".to_string());
 }
 
+#[derive(Clone, Debug)]
+struct LeanStep {
+    reopen: bool,
+    now: i64,
+    probe: i64,
+    op: WriteOp,
+    query: Query,
+}
+
 struct LeanCase {
     seed: [u8; 32],
     index: usize,
-    steps: String,
+    steps: Vec<LeanStep>,
     expected: Vec<String>,
 }
 
@@ -1172,14 +1207,13 @@ fn oracle_trace(seed: [u8; 32], index: usize, mut model: Model, steps: &[Step]) 
     for step in steps {
         model = Model::apply(model, step);
         let applied = model.last.as_ref().expect("the model applied this step");
-        lean_steps.push(format!(
-            "  ({}, {}, {}, {}, {})",
-            applied.reopen,
-            applied.now,
-            applied.probe,
-            lean_op(&applied.op),
-            lean_query(&applied.query)
-        ));
+        lean_steps.push(LeanStep {
+            reopen: applied.reopen,
+            now: applied.now,
+            probe: applied.probe,
+            op: applied.op.clone(),
+            query: applied.query.clone(),
+        });
         expected.push(match &applied.expected {
             Ok(event_id) => format!("ok {event_id}"),
             Err(error) => render_error(error),
@@ -1190,9 +1224,34 @@ fn oracle_trace(seed: [u8; 32], index: usize, mut model: Model, steps: &[Step]) 
     LeanCase {
         seed,
         index,
-        steps: lean_steps.join(",\n"),
+        steps: lean_steps,
         expected,
     }
+}
+
+fn encode_batch(cases: &[LeanCase]) -> String {
+    let mut out = String::new();
+    push_hex(&mut out, &cases.len().to_string());
+    for case in cases {
+        push_hex(&mut out, &case.steps.len().to_string());
+        for step in &case.steps {
+            push_hex(&mut out, if step.reopen { "1" } else { "0" });
+            push_hex(&mut out, &step.now.to_string());
+            push_hex(&mut out, &step.probe.to_string());
+            push_op(&mut out, &step.op);
+            push_query(&mut out, &step.query);
+        }
+    }
+    out
+}
+
+fn decode_hex_line(line: &str) -> String {
+    assert!(line.len().is_multiple_of(2), "even hex length");
+    let mut bytes = Vec::with_capacity(line.len() / 2);
+    for at in (0..line.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(&line[at..at + 2], 16).expect("hex trace token"));
+    }
+    String::from_utf8(bytes).expect("utf-8 trace token")
 }
 
 fn lean_cases(seed: [u8; 32], keep: impl Fn(usize) -> bool, count: usize) -> Vec<LeanCase> {
@@ -1232,24 +1291,274 @@ fn fresh_seed() -> [u8; 32] {
     seed
 }
 
-fn run_lean(source: &str) -> Vec<String> {
-    let mut lean = Command::new("lean")
-        .arg("--stdin")
-        .stdin(Stdio::piped())
+const LEAN_DRIVER: &str = r#"
+def hexNibble (c : Char) : Option Nat :=
+  let n := c.toNat
+  if 48 ≤ n && n ≤ 57 then some (n - 48)
+  else if 97 ≤ n && n ≤ 102 then some (n - 87)
+  else if 65 ≤ n && n ≤ 70 then some (n - 55)
+  else none
+
+def decodeHexBytes : List Char → Option (List UInt8)
+  | [] => some []
+  | a :: b :: rest => do
+    let hi ← hexNibble a
+    let lo ← hexNibble b
+    let tail ← decodeHexBytes rest
+    pure (UInt8.ofNat (hi * 16 + lo) :: tail)
+  | _ => none
+
+def bytesOfList (xs : List UInt8) : ByteArray :=
+  xs.foldl (fun b x => b.push x) ByteArray.empty
+
+def decodeHex (token : String) : Option String := do
+  let bytes ← decodeHexBytes token.toList
+  String.fromUTF8? (bytesOfList bytes)
+
+def hexDigit (n : Nat) : Char :=
+  if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+
+def encodeHexBytes : List UInt8 → List Char
+  | [] => []
+  | b :: rest =>
+    let n := b.toNat
+    hexDigit (n / 16) :: hexDigit (n % 16) :: encodeHexBytes rest
+
+def encodeHex (s : String) : String :=
+  String.ofList (encodeHexBytes s.toUTF8.toList)
+
+def readToken (stdin : IO.FS.Stream) : IO String := do
+  let line ← stdin.getLine
+  if line.isEmpty then
+    throw (IO.userError "truncated token stream")
+  pure line.trimAsciiEnd.copy
+
+def needHex (stdin : IO.FS.Stream) : IO String := do
+  let token ← readToken stdin
+  match decodeHex token with
+  | some s => pure s
+  | none => throw (IO.userError s!"bad hex token {token}")
+
+def needInt (stdin : IO.FS.Stream) : IO Int := do
+  let s ← needHex stdin
+  match s.toInt? with
+  | some n => pure n
+  | none => throw (IO.userError s!"bad int {s}")
+
+def needNat (stdin : IO.FS.Stream) : IO Nat := do
+  let s ← needHex stdin
+  match s.toNat? with
+  | some n => pure n
+  | none => throw (IO.userError s!"bad nat {s}")
+
+def needBool (stdin : IO.FS.Stream) : IO Bool := do
+  let s ← needHex stdin
+  match s with
+  | "0" => pure false
+  | "1" => pure true
+  | _ => throw (IO.userError s!"bad bool {s}")
+
+def needKinds (stdin : IO.FS.Stream) : IO (List String) := do
+  let n ← needNat stdin
+  let rec go (k : Nat) (acc : List String) : IO (List String) :=
+    match k with
+    | 0 => pure acc.reverse
+    | k+1 => do
+      let kind ← needHex stdin
+      go k (kind :: acc)
+  go n []
+
+def needValue (stdin : IO.FS.Stream) : IO (Option String) := do
+  let tag ← needHex stdin
+  match tag with
+  | "none" => pure none
+  | "some" => do
+    let v ← needHex stdin
+    pure (some v)
+  | _ => throw (IO.userError s!"bad option {tag}")
+
+open GraphStoreSpec
+
+def needOp (stdin : IO.FS.Stream) : IO WriteOp := do
+  let tag ← needHex stdin
+  match tag with
+  | "addKind" => do
+    let kind ← needHex stdin
+    pure (.addKind kind)
+  | "retireKind" => do
+    let kind ← needHex stdin
+    pure (.retireKind kind)
+  | "recordNode" => do
+    let nodeId ← needHex stdin
+    let kind ← needHex stdin
+    let value ← needValue stdin
+    pure (.recordNode nodeId kind value)
+  | "recordEdge" => do
+    let edgeId ← needHex stdin
+    let src ← needHex stdin
+    let dst ← needHex stdin
+    let kind ← needHex stdin
+    pure (.recordEdge edgeId src dst kind)
+  | "acquireClaim" => do
+    let nodeId ← needHex stdin
+    let holder ← needHex stdin
+    let expiresAt ← needInt stdin
+    let claimId ← needHex stdin
+    pure (.acquireClaim nodeId holder expiresAt claimId)
+  | "retireClaim" => do
+    let claimId ← needHex stdin
+    pure (.retireClaim claimId)
+  | "transferClaim" => do
+    let oldClaimId ← needHex stdin
+    let newHolder ← needHex stdin
+    let newExpiresAt ← needInt stdin
+    let newClaimId ← needHex stdin
+    pure (.transferClaim oldClaimId newHolder newExpiresAt newClaimId)
+  | _ => throw (IO.userError s!"bad op {tag}")
+
+def needQuery (stdin : IO.FS.Stream) : IO Query := do
+  let node ← needHex stdin
+  let edge ← needHex stdin
+  let allOf ← needKinds stdin
+  let noneOf ← needKinds stdin
+  let limit ← needNat stdin
+  let afterInt ← needInt stdin
+  if afterInt < 0 then
+    throw (IO.userError s!"bad after {afterInt}")
+  pure { node := node, edge := edge, allOf := allOf, noneOf := noneOf, limit := limit, after := afterInt.toNat }
+
+def needStep (stdin : IO.FS.Stream) : IO (Bool × Timestamp × Int × WriteOp × Query) := do
+  let reopen ← needBool stdin
+  let now ← needInt stdin
+  let probe ← needInt stdin
+  let op ← needOp stdin
+  let query ← needQuery stdin
+  pure (reopen, now, probe, op, query)
+
+def needSteps (n : Nat) (stdin : IO.FS.Stream) :
+    IO (List (Bool × Timestamp × Int × WriteOp × Query)) := do
+  let rec go (k : Nat) (acc : List (Bool × Timestamp × Int × WriteOp × Query)) :
+      IO (List (Bool × Timestamp × Int × WriteOp × Query)) :=
+    match k with
+    | 0 => pure acc.reverse
+    | k+1 => do
+      let step ← needStep stdin
+      go k (step :: acc)
+  go n []
+
+def emitTrace (lines : List String) : IO Unit := do
+  for line in lines do
+    IO.println (encodeHex line)
+
+def runSequences (n : Nat) (stdin : IO.FS.Stream) : IO Unit := do
+  match n with
+  | 0 => pure ()
+  | n+1 => do
+    let stepsN ← needNat stdin
+    let steps ← needSteps stepsN stdin
+    emitTrace (trace 0 steps)
+    runSequences n stdin
+
+def main : IO Unit := do
+  let stdin ← IO.getStdin
+  let n ← needNat stdin
+  runSequences n stdin
+"#;
+
+fn lean_tests_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(name)
+}
+
+fn read_lean(name: &str) -> String {
+    std::fs::read_to_string(lean_tests_path(name)).expect("read Lean source")
+}
+
+fn command_output(command: &mut Command, what: &str) -> std::process::Output {
+    command
         .stdout(Stdio::piped())
-        .spawn()
-        .expect("lean must be on PATH");
-    let mut stdin = lean.stdin.take().expect("lean stdin");
-    let source = source.to_string();
-    let writer = std::thread::spawn(move || stdin.write_all(source.as_bytes()));
-    let output = lean.wait_with_output().expect("lean ran");
-    writer
-        .join()
-        .expect("writer thread")
-        .expect("lean read the source");
-    let text = String::from_utf8(output.stdout).expect("lean printed UTF-8");
-    assert!(output.status.success(), "lean failed:\n{text}");
-    text.lines().map(String::from).collect()
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap_or_else(|error| panic!("{what} failed to start: {error}"))
+}
+
+fn assert_success(output: &std::process::Output, what: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{what} failed:\n{stdout}{stderr}");
+}
+
+struct LeanTraceBin {
+    dir: TempDir,
+    bin: PathBuf,
+}
+
+impl LeanTraceBin {
+    fn compile() -> Self {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let source = root.join("trace.lean");
+        let c_file = root.join("trace.c");
+        let bin = root.join("trace");
+        let wrapper = format!(
+            "{}\n{}\n{}",
+            read_lean("flygraph-core.lean"),
+            read_lean("flygraph-core-trace.lean"),
+            LEAN_DRIVER
+        );
+        std::fs::write(&source, wrapper).expect("write Lean wrapper");
+        let compiled = command_output(
+            Command::new("lean")
+                .arg("--root")
+                .arg(root)
+                .arg("-c")
+                .arg(&c_file)
+                .arg(&source),
+            "lean -c",
+        );
+        assert_success(&compiled, "lean -c");
+        let linked = command_output(
+            Command::new("leanc")
+                .arg("-O3")
+                .arg("-o")
+                .arg(&bin)
+                .arg(&c_file),
+            "leanc -O3",
+        );
+        assert_success(&linked, "leanc -O3");
+        LeanTraceBin { dir, bin }
+    }
+
+    fn run(&self, input: &str) -> Vec<String> {
+        let mut child = Command::new(&self.bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("compiled Lean trace binary");
+        let mut stdin = child.stdin.take().expect("trace stdin");
+        let payload = input.to_string();
+        let writer = std::thread::spawn(move || stdin.write_all(payload.as_bytes()));
+        let output = child.wait_with_output().expect("trace binary ran");
+        writer
+            .join()
+            .expect("writer thread")
+            .expect("trace binary read the batch");
+        let stdout = String::from_utf8(output.stdout).expect("trace printed UTF-8");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "trace binary failed:\n{stdout}{stderr}"
+        );
+        stdout.lines().map(decode_hex_line).collect()
+    }
+}
+
+impl Drop for LeanTraceBin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.dir.path());
+    }
 }
 
 #[test]
@@ -1259,14 +1568,8 @@ fn lean_model_agrees_with_oracle() {
         .map(|line| saved_lean_case(line))
         .collect();
     cases.extend(lean_cases(fresh_seed(), |_| true, LEAN_SEQUENCES));
-    let mut source = format!("{LEAN_MODEL}\n{LEAN_TRACE}\n");
-    for case in &cases {
-        source.push_str(&format!(
-            "open GraphStoreSpec in\n#eval IO.println (\"\\n\".intercalate (trace 0 [\n{}]))\n",
-            case.steps
-        ));
-    }
-    let got = run_lean(&source);
+    let lean = LeanTraceBin::compile();
+    let got = lean.run(&encode_batch(&cases));
     let traces: Vec<&[String]> = got.split_inclusive(|line| line == "end").collect();
     assert_eq!(traces.len(), cases.len(), "one trace per sequence");
     let diverged = cases
@@ -1279,7 +1582,7 @@ fn lean_model_agrees_with_oracle() {
             .find(|&i| case.expected.get(i) != trace.get(i))
             .expect("a differing line");
         panic!(
-            "Lean and the oracle diverge at trace line {line} of sequence {}, saved in {LEAN_CASE_FILE}:\n  oracle: {:?}\n  lean:   {:?}\nsteps (reopen, now, probe, op, query):\n{}",
+            "Lean and the oracle diverge at trace line {line} of sequence {}, saved in {LEAN_CASE_FILE}:\n  oracle: {:?}\n  lean:   {:?}\nsteps (reopen, now, probe, op, query):\n{:#?}",
             case.saved_as(),
             case.expected.get(line),
             trace.get(line),
