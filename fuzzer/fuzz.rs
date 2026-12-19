@@ -93,7 +93,7 @@ fn db_full(c: &Connection) -> Full {
         ),
         vocab: q(
             c,
-            "SELECT event_id, kind, 0, version FROM vocabulary UNION ALL SELECT event_id, kind, 1, version FROM vocabulary_retirements ORDER BY 1 DESC, 2 ASC",
+            "SELECT event_id, kind, action = 'retire', version FROM vocabulary ORDER BY 1 DESC, 2 ASC",
             |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? == 1, r.get(3)?)),
         ),
         version: q(c, "SELECT version FROM vocabulary_version", |r| r.get(0))[0],
@@ -138,7 +138,7 @@ fn db_full(c: &Connection) -> Full {
         ),
         active_claims: q(
             c,
-            "SELECT event_id, claim_id, node_id, holder, kind, expires_at FROM active_claims",
+            "SELECT event_id, claim_id, node_id, holder, kind, expires_at FROM unretired_leases WHERE expires_at > (SELECT recorded_at FROM event_clock) ORDER BY event_id DESC, claim_id ASC",
             |r| {
                 Ok((
                     r.get(0)?,
@@ -1293,14 +1293,14 @@ fn report(label: &str, st: &Stats, verbose: bool) {
 fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         (
-            "active_claims >= clock",
-            "WHERE c.expires_at > (SELECT recorded_at FROM events ORDER BY event_id DESC LIMIT 1)",
-            "WHERE c.expires_at >= (SELECT recorded_at FROM events ORDER BY event_id DESC LIMIT 1)",
+            "unretired lease view keeps retired leases",
+            "   AND NOT EXISTS (SELECT 1 FROM claims WHERE claim_id = c.claim_id AND kind = 'flygraph:retired')",
+            "",
         ),
         (
             "active_nodes order ASC",
-            " ORDER BY n.event_id DESC;",
-            " ORDER BY n.event_id ASC;",
+            " ORDER BY n.event_id DESC, n.node_id ASC, n.kind ASC;",
+            " ORDER BY n.event_id ASC, n.node_id ASC, n.kind ASC;",
         ),
         (
             "active_edges keeps tombstone",
@@ -1309,8 +1309,8 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "acquire expiry < instead of <=",
-            "   WHERE NEW.expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);",
-            "   WHERE NEW.expires_at < (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);",
+            "  SELECT RAISE(ABORT, 'INVARIANT: expires_at must be > recorded_at')\n   WHERE NEW.expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);",
+            "  SELECT RAISE(ABORT, 'INVARIANT: expires_at must be > recorded_at')\n   WHERE NEW.expires_at < (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);",
         ),
         (
             "transfer expired < instead of <=",
@@ -1319,8 +1319,8 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "active_nodes ignores retirement",
-            "   AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = n.node_id AND kind = 'flygraph:retired')\n ORDER BY n.event_id DESC;",
-            " ORDER BY n.event_id DESC;",
+            "   AND NOT EXISTS (SELECT 1 FROM nodes WHERE node_id = n.node_id AND kind = 'flygraph:retired')\n ORDER BY n.event_id DESC, n.node_id ASC, n.kind ASC;",
+            " ORDER BY n.event_id DESC, n.node_id ASC, n.kind ASC;",
         ),
         (
             "vocab active order by kind DESC",
@@ -1334,42 +1334,42 @@ fn mutations() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "lease conflict check dropped",
-            "  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE EXISTS (SELECT 1 FROM active_claims WHERE node_id = NEW.node_id\n",
-            "  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE 0 AND EXISTS (SELECT 1 FROM active_claims WHERE node_id = NEW.node_id\n",
+            "  SELECT RAISE(ABORT, 'INVARIANT: expires_at must be > recorded_at')\n   WHERE NEW.expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);\n  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE EXISTS (SELECT 1 FROM unretired_leases WHERE node_id = NEW.node_id\n",
+            "  SELECT RAISE(ABORT, 'INVARIANT: expires_at must be > recorded_at')\n   WHERE NEW.expires_at <= (SELECT recorded_at FROM events WHERE event_id = NEW.event_id);\n  SELECT RAISE(ABORT, 'CONFLICT: node already holds an active lease')\n   WHERE 0 AND EXISTS (SELECT 1 FROM unretired_leases WHERE node_id = NEW.node_id\n",
         ),
         (
             "reserved rule dropped",
-            "  SELECT RAISE(ABORT, 'INVARIANT: kind name is reserved') WHERE substr(NEW.kind, 1, 9) = 'flygraph:';\n",
+            "  SELECT RAISE(ABORT, 'INVARIANT: kind name is reserved')\n   WHERE NEW.action = 'add' AND substr(NEW.kind, 1, 9) = 'flygraph:';\n",
             "",
         ),
         (
             "reserved rule after the exists rule",
-            "  SELECT RAISE(ABORT, 'INVARIANT: kind name is reserved') WHERE substr(NEW.kind, 1, 9) = 'flygraph:';\n  SELECT RAISE(ABORT, 'INVARIANT: cannot re-add retired kind') WHERE EXISTS (SELECT 1 FROM vocabulary_retirements WHERE kind = NEW.kind);\n  SELECT RAISE(ABORT, 'INVARIANT: kind already exists') WHERE EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind);\n",
-            "  SELECT RAISE(ABORT, 'INVARIANT: cannot re-add retired kind') WHERE EXISTS (SELECT 1 FROM vocabulary_retirements WHERE kind = NEW.kind);\n  SELECT RAISE(ABORT, 'INVARIANT: kind already exists') WHERE EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind);\n  SELECT RAISE(ABORT, 'INVARIANT: kind name is reserved') WHERE substr(NEW.kind, 1, 9) = 'flygraph:';\n",
+            "  SELECT RAISE(ABORT, 'INVARIANT: kind name is reserved')\n   WHERE NEW.action = 'add' AND substr(NEW.kind, 1, 9) = 'flygraph:';\n  SELECT RAISE(ABORT, 'INVARIANT: cannot re-add retired kind')\n   WHERE NEW.action = 'add' AND EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind AND action = 'retire');\n  SELECT RAISE(ABORT, 'INVARIANT: kind already exists')\n   WHERE NEW.action = 'add' AND EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind AND action = 'add');\n",
+            "  SELECT RAISE(ABORT, 'INVARIANT: cannot re-add retired kind')\n   WHERE NEW.action = 'add' AND EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind AND action = 'retire');\n  SELECT RAISE(ABORT, 'INVARIANT: kind already exists')\n   WHERE NEW.action = 'add' AND EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind AND action = 'add');\n  SELECT RAISE(ABORT, 'INVARIANT: kind name is reserved')\n   WHERE NEW.action = 'add' AND substr(NEW.kind, 1, 9) = 'flygraph:';\n",
         ),
         (
             "reserved prefix matched without case",
-            "WHERE substr(NEW.kind, 1, 9) = 'flygraph:';",
-            "WHERE NEW.kind LIKE 'flygraph:%';",
+            "WHERE NEW.action = 'add' AND substr(NEW.kind, 1, 9) = 'flygraph:';",
+            "WHERE NEW.action = 'add' AND NEW.kind LIKE 'flygraph:%';",
         ),
         (
             "reserved prefix without the colon",
-            "WHERE substr(NEW.kind, 1, 9) = 'flygraph:';",
-            "WHERE substr(NEW.kind, 1, 8) = 'flygraph';",
+            "WHERE NEW.action = 'add' AND substr(NEW.kind, 1, 9) = 'flygraph:';",
+            "WHERE NEW.action = 'add' AND substr(NEW.kind, 1, 8) = 'flygraph';",
         ),
         (
             "seed lock by prefix",
-            "WHERE NEW.kind = 'flygraph:retired' OR NEW.kind = 'flygraph:lease';",
-            "WHERE substr(NEW.kind, 1, 9) = 'flygraph:';",
+            "WHERE NEW.action = 'retire' AND (NEW.kind = 'flygraph:retired' OR NEW.kind = 'flygraph:lease');",
+            "WHERE NEW.action = 'retire' AND substr(NEW.kind, 1, 9) = 'flygraph:';",
         ),
         (
             "node tombstone is the bare word",
-            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'flygraph:retired');\n  SELECT RAISE(ABORT, 'INVARIANT: node retirement value must be None')",
-            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'retired');\n  SELECT RAISE(ABORT, 'INVARIANT: node retirement value must be None')",
+            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'flygraph:retired');\n  SELECT RAISE(ABORT, 'NOT_FOUND: cannot retire unknown node')",
+            "WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id AND kind = 'retired');\n  SELECT RAISE(ABORT, 'NOT_FOUND: cannot retire unknown node')",
         ),
         (
             "re-add retired kind wording order",
-            "  SELECT RAISE(ABORT, 'INVARIANT: cannot re-add retired kind') WHERE EXISTS (SELECT 1 FROM vocabulary_retirements WHERE kind = NEW.kind);\n",
+            "  SELECT RAISE(ABORT, 'INVARIANT: cannot re-add retired kind')\n   WHERE NEW.action = 'add' AND EXISTS (SELECT 1 FROM vocabulary WHERE kind = NEW.kind AND action = 'retire');\n",
             "",
         ),
         (

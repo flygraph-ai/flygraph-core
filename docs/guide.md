@@ -136,7 +136,7 @@ A new store holds two of them, `flygraph:retired` and `flygraph:lease`.
 Neither seed kind can be retired, and no name with the prefix can be added.
 The prefix match is exact, so `flygraph` and `Flygraph:x` are ordinary names.
 The bare word `retired` is also ordinary: a row of that kind can carry a value and retires nothing.
-The seed kind `flygraph:lease` stays active, so a node or an edge can still use that kind as a label.
+The seed kind `flygraph:lease` stays in the vocabulary for claims. A node or an edge cannot use that kind as a label.
 
 ```rust
 use flygraph_core::{GraphStore, StoreError};
@@ -175,16 +175,24 @@ assert!(store.active_node("a")?.is_empty());
 store.add_kind(5, "node")?;
 store.record_node(5, "b", "node", None)?;
 store.record_node(5, "c", "node", None)?;
-store.record_node(5, "b", "flygraph:lease", Some("label"))?;
-store.record_edge(5, "bc", "b", "c", "flygraph:lease")?;
-assert_eq!(store.active_node("b")?.len(), 2);
-assert_eq!(store.active_edge("bc")?.expect("edge").kind, "flygraph:lease");
+let lease_node = store.record_node(5, "b", "flygraph:lease", Some("label")).unwrap_err();
+assert_eq!(
+    lease_node.to_string(),
+    "INVARIANT: flygraph:lease cannot label a node or an edge"
+);
+let lease_edge = store.record_edge(5, "bc", "b", "c", "flygraph:lease").unwrap_err();
+assert_eq!(
+    lease_edge.to_string(),
+    "INVARIANT: flygraph:lease cannot label a node or an edge"
+);
+assert_eq!(store.active_node("b")?.len(), 1);
+assert_eq!(store.active_edge("bc")?, None);
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
 ## Nodes
 
-A node carries one optional text value per kind, and the latest write for a kind wins. `active_nodes` returns rows newest first. Recording the kind `flygraph:retired` with no value retires the whole node for good.
+A node carries one optional text value per kind, and the latest write for a kind wins. `active_nodes` returns rows newest first. Recording the kind `flygraph:retired` with no value retires the whole node for good. Retiring a node that the store does not hold is not found.
 
 ```rust
 use flygraph_core::{GraphStore, NodeRow};
@@ -221,6 +229,8 @@ assert!(store.active_nodes()?.is_empty());
 
 let gone = store.record_node(6, "a", "node", None).unwrap_err();
 assert_eq!(gone.to_string(), "INVARIANT: node is permanently retired");
+let missing = store.record_node(6, "ghost", "flygraph:retired", None).unwrap_err();
+assert_eq!(missing.to_string(), "NOT_FOUND: cannot retire unknown node");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -778,6 +788,8 @@ The model lives in `tests/flygraph-core.lean`.
 The proofs cover append-only model steps and contiguous event IDs.
 The proofs cover a monotonic clock and the `now` clamp.
 The proofs cover vocabulary rules, reserved-prefix rules, and retirement rules.
+The proofs cover rejection of `flygraph:lease` as a node or edge kind.
+The proofs cover rejection of retiring a node the store does not hold.
 The proofs cover one active lease per node.
 The proofs cover every read definition and its order.
 The model abstracts away SQLite, WAL, triggers, the format stamp, `Storage` errors, and `i64` bounds.

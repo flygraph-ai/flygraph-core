@@ -9,40 +9,41 @@ pub use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x464C_5947;
-const USER_VERSION: i64 = 5;
+const USER_VERSION: i64 = 6;
 const STATEMENT_CACHE: usize = 64;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 const WAL_ATTEMPTS: u32 = 500;
 const WAL_RETRY_PAUSE: Duration = Duration::from_millis(10);
-const WRITE_ATTEMPTS: u32 = 20;
-const WRITE_RETRY_PAUSE: Duration = Duration::from_millis(10);
-const REQUIRED_OBJECTS: i64 = 40;
+const REQUIRED_OBJECTS: i64 = 35;
 
 const READ_STAMP: &str = "SELECT (SELECT application_id FROM pragma_application_id), \
      (SELECT user_version FROM pragma_user_version), (SELECT COUNT(*) FROM sqlite_schema)";
 
-const READ_SCHEMA: &str = "SELECT COUNT(*) FROM sqlite_schema WHERE name IN (\
-     'events', 'vocabulary', 'vocabulary_retirements', 'nodes', 'edges', 'claims', \
-     'nodes_by_id', 'edges_by_id', 'edges_by_src', 'edges_by_dst', 'claims_by_node', \
-     'claims_by_event', 'vocabulary_by_event', 'vocabulary_retirements_by_event', \
-     'vocabulary_version', 'active_vocabulary', 'active_nodes', 'active_edges', \
-     'event_clock', 'unretired_leases', 'active_claims', \
-     'events_no_update', 'events_no_delete', 'vocabulary_no_update', 'vocabulary_no_delete', \
-     'vocabulary_retirements_no_update', 'vocabulary_retirements_no_delete', \
-     'nodes_no_update', 'nodes_no_delete', 'edges_no_update', 'edges_no_delete', \
-     'claims_no_update', 'claims_no_delete', 'events_guard', 'vocabulary_guard', \
-     'vocabulary_retirements_guard', 'nodes_guard', 'edges_guard', \
-     'claims_lease_guard', 'claims_retire_guard')";
+const READ_SCHEMA: &str = "SELECT COUNT(*) FROM sqlite_schema WHERE (type, name) IN (\
+     ('table', 'events'), ('table', 'vocabulary'), ('table', 'nodes'), ('table', 'edges'), \
+     ('table', 'claims'), ('index', 'nodes_by_id'), ('index', 'edges_by_id'), \
+     ('index', 'edges_by_src'), ('index', 'edges_by_dst'), ('index', 'claims_by_node'), \
+     ('index', 'claims_by_event'), ('index', 'vocabulary_by_event'), \
+     ('view', 'vocabulary_version'), ('view', 'active_vocabulary'), ('view', 'active_nodes'), \
+     ('view', 'active_edges'), ('view', 'event_clock'), ('view', 'unretired_leases'), \
+     ('trigger', 'events_no_update'), ('trigger', 'events_no_delete'), \
+     ('trigger', 'vocabulary_no_update'), ('trigger', 'vocabulary_no_delete'), \
+     ('trigger', 'nodes_no_update'), ('trigger', 'nodes_no_delete'), \
+     ('trigger', 'edges_no_update'), ('trigger', 'edges_no_delete'), \
+     ('trigger', 'claims_no_update'), ('trigger', 'claims_no_delete'), \
+     ('trigger', 'events_guard'), ('trigger', 'vocabulary_guard'), ('trigger', 'nodes_guard'), \
+     ('trigger', 'edges_guard'), ('trigger', 'claims_lease_guard'), \
+     ('trigger', 'claims_successor_guard'), ('trigger', 'claims_retire_guard'))";
 
 const INSERT_EVENT: &str = "INSERT INTO events (event_id, recorded_at) \
      VALUES ((SELECT MAX(event_id) FROM events) + 1, MAX((SELECT recorded_at FROM event_clock), ?1)) \
      RETURNING event_id";
 
-const INSERT_KIND: &str = "INSERT INTO vocabulary (kind, event_id, version) \
-     VALUES (?2, ?1, 1 + (SELECT version FROM vocabulary_version))";
+const INSERT_KIND: &str = "INSERT INTO vocabulary (event_id, kind, action, version) \
+     VALUES (?1, ?2, 'add', 1 + (SELECT version FROM vocabulary_version))";
 
-const INSERT_KIND_RETIREMENT: &str = "INSERT INTO vocabulary_retirements (kind, event_id, version) \
-     VALUES (?2, ?1, 1 + (SELECT version FROM vocabulary_version))";
+const INSERT_KIND_RETIREMENT: &str = "INSERT INTO vocabulary (event_id, kind, action, version) \
+     VALUES (?1, ?2, 'retire', 1 + (SELECT version FROM vocabulary_version))";
 
 const INSERT_NODE: &str =
     "INSERT INTO nodes (event_id, node_id, kind, value) VALUES (?1, ?2, ?3, ?4)";
@@ -67,20 +68,20 @@ const SELECT_VERSION: &str = "SELECT version FROM vocabulary_version";
 
 const SELECT_KINDS: &str = "SELECT kind FROM active_vocabulary ORDER BY event_id DESC, kind ASC";
 
-const SELECT_NODES: &str =
-    "SELECT event_id, node_id, kind, value FROM active_nodes ORDER BY event_id DESC";
+const SELECT_NODES: &str = "SELECT event_id, node_id, kind, value FROM active_nodes \
+     ORDER BY event_id DESC, node_id ASC, kind ASC";
 
 const SELECT_EDGES: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, kind \
-     FROM active_edges ORDER BY event_id DESC";
+     FROM active_edges ORDER BY event_id DESC, edge_id ASC";
 
 const SELECT_CLAIMS: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
      FROM unretired_leases WHERE expires_at > MAX((SELECT recorded_at FROM event_clock), ?1) \
-     ORDER BY event_id DESC";
+     ORDER BY event_id DESC, claim_id ASC";
 
 const SELECT_CLOCK: &str = "SELECT recorded_at FROM event_clock";
 
 const SELECT_NODE: &str = "SELECT event_id, node_id, kind, value FROM active_nodes \
-     WHERE node_id = ?1 ORDER BY event_id DESC";
+     WHERE node_id = ?1 ORDER BY event_id DESC, kind ASC";
 
 const SELECT_EDGE: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, kind \
      FROM active_edges WHERE edge_id = ?1";
@@ -88,35 +89,33 @@ const SELECT_EDGE: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, k
 const SELECT_LEASE: &str = "SELECT event_id, claim_id, node_id, holder, kind, expires_at \
      FROM unretired_leases \
      WHERE node_id = ?1 AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?2) \
-     ORDER BY event_id DESC LIMIT 1";
+     ORDER BY event_id DESC, claim_id ASC LIMIT 1";
 
 const SELECT_EDGES_FROM: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, kind \
-     FROM active_edges WHERE src_node_id = ?1 ORDER BY event_id DESC";
+     FROM active_edges WHERE src_node_id = ?1 ORDER BY event_id DESC, edge_id ASC";
 
 const SELECT_EDGES_TO: &str = "SELECT event_id, edge_id, src_node_id, dst_node_id, kind \
-     FROM active_edges WHERE dst_node_id = ?1 ORDER BY event_id DESC";
+     FROM active_edges WHERE dst_node_id = ?1 ORDER BY event_id DESC, edge_id ASC";
 
 const SELECT_NODE_HISTORY: &str = "SELECT n.event_id, n.node_id, n.kind, n.value, x.recorded_at \
      FROM nodes n JOIN events x ON x.event_id = n.event_id \
-     WHERE n.node_id = ?1 ORDER BY n.event_id DESC";
+     WHERE n.node_id = ?1 ORDER BY n.event_id DESC, n.kind ASC";
 
 const SELECT_CLAIM_HISTORY: &str = "SELECT c.event_id, c.claim_id, c.node_id, c.holder, c.kind, c.expires_at, x.recorded_at \
      FROM claims c JOIN events x ON x.event_id = c.event_id \
-     WHERE c.node_id = ?1 ORDER BY c.event_id DESC, c.kind ASC";
+     WHERE c.node_id = ?1 ORDER BY c.event_id DESC, c.kind ASC, c.claim_id ASC";
 
 const SELECT_EVENTS_AFTER: &str = "WITH page AS (SELECT event_id, recorded_at FROM events \
      WHERE event_id > ?1 ORDER BY event_id ASC LIMIT ?2) \
-     SELECT p.event_id, p.recorded_at, 'vocabulary', r.kind, NULL, NULL, NULL, r.version \
+     SELECT p.event_id, p.recorded_at, 'vocabulary', r.kind, r.action, NULL, NULL, r.version \
      FROM page p JOIN vocabulary r ON r.event_id = p.event_id \
-     UNION ALL SELECT p.event_id, p.recorded_at, 'vocabulary_retirements', r.kind, NULL, NULL, NULL, r.version \
-     FROM page p JOIN vocabulary_retirements r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'nodes', r.kind, r.node_id, r.value, NULL, NULL \
      FROM page p JOIN nodes r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'edges', r.kind, r.edge_id, r.src_node_id, r.dst_node_id, NULL \
      FROM page p JOIN edges r ON r.event_id = p.event_id \
      UNION ALL SELECT p.event_id, p.recorded_at, 'claims', r.kind, r.claim_id, r.node_id, r.holder, r.expires_at \
      FROM page p JOIN claims r ON r.event_id = p.event_id \
-     ORDER BY 1 ASC, 4 DESC";
+     ORDER BY 1 ASC, 4 DESC, 5 DESC";
 
 const SELECT_NODES_BY_KINDS: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
      FROM nodes GROUP BY node_id HAVING SUM(kind = 'flygraph:retired') = 0 \
@@ -125,10 +124,10 @@ const SELECT_NODES_BY_KINDS: &str = "WITH matched AS (SELECT node_id, MIN(event_
          = (SELECT COUNT(DISTINCT value) FROM json_each(?1)) \
      AND NOT EXISTS (SELECT 1 FROM json_each(?2) \
           WHERE value IN (SELECT kind FROM nodes AS carried WHERE carried.node_id = nodes.node_id)) \
-     ORDER BY newest DESC LIMIT ?3) \
+     ORDER BY newest DESC, node_id ASC LIMIT ?3) \
      SELECT n.event_id, n.node_id, n.kind, n.value \
      FROM matched m JOIN active_nodes n ON n.node_id = m.node_id \
-     ORDER BY n.event_id DESC";
+     ORDER BY n.event_id DESC, n.node_id ASC, n.kind ASC";
 
 const SELECT_UNCLAIMED_NODES: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
      FROM nodes GROUP BY node_id HAVING SUM(kind = 'flygraph:retired') = 0 \
@@ -140,10 +139,10 @@ const SELECT_UNCLAIMED_NODES: &str = "WITH matched AS (SELECT node_id, MIN(event
      AND NOT EXISTS (SELECT 1 FROM unretired_leases \
           WHERE node_id = nodes.node_id \
           AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?3)) \
-     ORDER BY first ASC LIMIT ?4) \
+     ORDER BY first ASC, node_id ASC LIMIT ?4) \
      SELECT n.event_id, n.node_id, n.kind, n.value \
      FROM matched m JOIN active_nodes n ON n.node_id = m.node_id \
-     ORDER BY m.first ASC, n.event_id DESC";
+     ORDER BY m.first ASC, n.event_id DESC, n.kind ASC";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventId(pub i64);
@@ -470,17 +469,8 @@ impl GraphStore {
         now: i64,
         payload: impl Fn(&Connection, i64) -> rusqlite::Result<()>,
     ) -> Result<EventId, StoreError> {
-        let mut attempts = 0;
-        loop {
-            match write_once(&mut self.conn, now, &payload) {
-                Ok(event_id) => return Ok(EventId(event_id)),
-                Err(error) if attempts < WRITE_ATTEMPTS && locked(&error) => {
-                    attempts += 1;
-                    sleep(WRITE_RETRY_PAUSE);
-                }
-                Err(error) => return Err(fail(error)),
-            }
-        }
+        let event_id = write_once(&mut self.conn, now, &payload).map_err(fail)?;
+        Ok(EventId(event_id))
     }
 }
 
@@ -512,13 +502,6 @@ fn write_once(
     payload(&tx, event_id)?;
     tx.commit()?;
     Ok(event_id)
-}
-
-fn locked(error: &rusqlite::Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    )
 }
 
 fn needs_schema(conn: &Connection) -> Result<bool, StoreError> {
@@ -642,12 +625,15 @@ fn change(row: &Row<'_>) -> rusqlite::Result<Change> {
     let table: String = row.get(2)?;
     let kind = row.get(3)?;
     Ok(match table.as_str() {
-        "vocabulary" | "vocabulary_retirements" => Change::Kind(KindRow {
-            event_id,
-            kind,
-            version: row.get(7)?,
-            retired: table == "vocabulary_retirements",
-        }),
+        "vocabulary" => {
+            let action: String = row.get(4)?;
+            Change::Kind(KindRow {
+                event_id,
+                kind,
+                version: row.get(7)?,
+                retired: action == "retire",
+            })
+        }
         "nodes" => Change::Node(NodeRow {
             event_id,
             node_id: row.get(4)?,

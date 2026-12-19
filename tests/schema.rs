@@ -4,24 +4,16 @@ use std::sync::Barrier;
 use flygraph_core::{GraphStore, NodeRow, StoreError, Uuid};
 use rusqlite::{Connection, ErrorCode};
 
-const TABLES: [&str; 6] = [
-    "events",
-    "vocabulary",
-    "vocabulary_retirements",
-    "nodes",
-    "edges",
-    "claims",
-];
+const TABLES: [&str; 5] = ["events", "vocabulary", "nodes", "edges", "claims"];
 
 const RACING_OPENS: usize = 8;
 const RACED_FILES: usize = 25;
 const WRITERS: usize = 8;
 const WRITES_EACH: usize = 100;
 const CONTESTED_NODES: usize = 40;
-const REQUIRED_OBJECTS: [&str; 40] = [
+const REQUIRED_OBJECTS: [&str; 35] = [
     "events",
     "vocabulary",
-    "vocabulary_retirements",
     "nodes",
     "edges",
     "claims",
@@ -32,20 +24,16 @@ const REQUIRED_OBJECTS: [&str; 40] = [
     "claims_by_node",
     "claims_by_event",
     "vocabulary_by_event",
-    "vocabulary_retirements_by_event",
     "vocabulary_version",
     "active_vocabulary",
     "active_nodes",
     "active_edges",
     "event_clock",
     "unretired_leases",
-    "active_claims",
     "events_no_update",
     "events_no_delete",
     "vocabulary_no_update",
     "vocabulary_no_delete",
-    "vocabulary_retirements_no_update",
-    "vocabulary_retirements_no_delete",
     "nodes_no_update",
     "nodes_no_delete",
     "edges_no_update",
@@ -54,10 +42,10 @@ const REQUIRED_OBJECTS: [&str; 40] = [
     "claims_no_delete",
     "events_guard",
     "vocabulary_guard",
-    "vocabulary_retirements_guard",
     "nodes_guard",
     "edges_guard",
     "claims_lease_guard",
+    "claims_successor_guard",
     "claims_retire_guard",
 ];
 
@@ -178,15 +166,15 @@ fn update_and_delete_abort_on_every_table() {
 
 fn add_kind_sql(verb: &str, kind: &str, event_id: i64) -> String {
     format!(
-        "{verb} INTO vocabulary (kind, event_id, version) \
-         VALUES ('{kind}', {event_id}, 1 + (SELECT version FROM vocabulary_version))"
+        "{verb} INTO vocabulary (event_id, kind, action, version) \
+         VALUES ({event_id}, '{kind}', 'add', 1 + (SELECT version FROM vocabulary_version))"
     )
 }
 
 fn retire_kind_sql(kind: &str, event_id: i64) -> String {
     format!(
-        "INSERT INTO vocabulary_retirements (kind, event_id, version) \
-         VALUES ('{kind}', {event_id}, 1 + (SELECT version FROM vocabulary_version))"
+        "INSERT INTO vocabulary (event_id, kind, action, version) \
+         VALUES ({event_id}, '{kind}', 'retire', 1 + (SELECT version FROM vocabulary_version))"
     )
 }
 
@@ -239,7 +227,10 @@ fn seed_kinds_cannot_be_retired() {
         assert_eq!(message, *expected, "{kind} at a new event");
     }
     assert_eq!(
-        scalar(&tx, "SELECT COUNT(*) FROM vocabulary_retirements"),
+        scalar(
+            &tx,
+            "SELECT COUNT(*) FROM vocabulary WHERE action = 'retire'"
+        ),
         1
     );
     for kind in ["node", "link"] {
@@ -248,12 +239,15 @@ fn seed_kinds_cannot_be_retired() {
             .expect(kind);
     }
     assert_eq!(
-        scalar(&tx, "SELECT COUNT(*) FROM vocabulary_retirements"),
+        scalar(
+            &tx,
+            "SELECT COUNT(*) FROM vocabulary WHERE action = 'retire'"
+        ),
         3
     );
     assert_eq!(
         scalar(&tx, "SELECT COUNT(*) FROM active_vocabulary"),
-        scalar(&tx, "SELECT COUNT(*) FROM vocabulary") - 3
+        scalar(&tx, "SELECT COUNT(*) FROM vocabulary WHERE action = 'add'") - 3
     );
 }
 
@@ -434,6 +428,70 @@ fn second_lease_on_a_node_aborts() {
 }
 
 #[test]
+fn same_event_retire_does_not_bypass_lease_guards_on_other_nodes() {
+    let dir = TempDir::new();
+    let mut store = GraphStore::open(dir.db()).expect("open");
+    store.add_kind(100, "node").expect("kind");
+    store.record_node(100, "a", "node", None).expect("a");
+    store.record_node(100, "b", "node", None).expect("b");
+    let claim_a = Uuid::new_v4();
+    let claim_b = Uuid::new_v4();
+    store
+        .acquire_claim(100, "a", "alice", 500, claim_a)
+        .expect("lease a");
+    store
+        .acquire_claim(100, "b", "bob", 500, claim_b)
+        .expect("lease b");
+    drop(store);
+
+    let conn = raw(&dir.db());
+    let tx = conn.unchecked_transaction().expect("begin");
+    let event_id = next_event(&tx);
+    tx.execute_batch(&format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{claim_a}', 'a', 'alice', 'flygraph:retired', 500)"
+    ))
+    .expect("retire a");
+
+    let missing = format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{}', 'c', 'carol', 'flygraph:lease', 900)",
+        Uuid::new_v4()
+    );
+    assert_eq!(
+        aborted(&tx, &missing),
+        "NOT_FOUND: claim target node does not exist"
+    );
+
+    let overlap_b = format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{}', 'b', 'carol', 'flygraph:lease', 900)",
+        Uuid::new_v4()
+    );
+    assert_eq!(
+        aborted(&tx, &overlap_b),
+        "CONFLICT: node already holds an active lease"
+    );
+
+    let successor = Uuid::new_v4();
+    tx.execute_batch(&format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{successor}', 'a', 'carol', 'flygraph:lease', 900)"
+    ))
+    .expect("successor on a");
+
+    let second_on_a = format!(
+        "INSERT INTO claims (event_id, claim_id, node_id, holder, kind, expires_at) \
+         VALUES ({event_id}, '{}', 'a', 'dave', 'flygraph:lease', 900)",
+        Uuid::new_v4()
+    );
+    assert_eq!(
+        aborted(&tx, &second_on_a),
+        "CONFLICT: node already holds an active lease"
+    );
+}
+
+#[test]
 fn rows_cannot_use_a_kind_outside_the_vocabulary() {
     let dir = TempDir::new();
     populate(&dir.db());
@@ -501,7 +559,7 @@ fn store_file_is_stamped_and_in_wal_mode() {
         .expect("journal_mode");
     assert_eq!(mode, "wal");
     assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-    assert_eq!(scalar(&conn, "PRAGMA user_version"), 5);
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 6);
 }
 
 #[test]
@@ -513,11 +571,11 @@ fn open_rejects_files_it_did_not_stamp() {
         .expect("foreign schema");
     let past = dir.0.join("past.db");
     raw(&past)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 4")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 5")
         .expect("past stamp");
     let future = dir.0.join("future.db");
     raw(&future)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 6")
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 7")
         .expect("future stamp");
     let junk = dir.0.join("junk.db");
     std::fs::write(&junk, [0x5A_u8; 4096]).expect("junk file");
@@ -539,7 +597,7 @@ fn open_rejects_files_it_did_not_stamp() {
 #[test]
 fn open_refuses_a_store_of_another_format_and_leaves_it_alone() {
     let dir = TempDir::new();
-    for user_version in [4, 6] {
+    for user_version in [5, 7] {
         let path = dir.0.join(format!("format-{user_version}.db"));
         populate(&path);
         let stamp = format!("PRAGMA user_version = {user_version}");
@@ -607,7 +665,7 @@ fn concurrent_first_opens_create_one_store() {
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM events"), 1);
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM vocabulary"), 2);
         assert_eq!(scalar(&conn, "PRAGMA application_id"), 0x464C_5947);
-        assert_eq!(scalar(&conn, "PRAGMA user_version"), 5);
+        assert_eq!(scalar(&conn, "PRAGMA user_version"), 6);
     }
 }
 
@@ -697,10 +755,10 @@ fn schema_names(conn: &Connection) -> Vec<String> {
     rows.map(|row| row.expect("name")).collect()
 }
 
-fn stamp_format_five(path: &Path) {
+fn stamp_format_six(path: &Path) {
     raw(path)
-        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 5")
-        .expect("stamp format 5");
+        .execute_batch("PRAGMA application_id = 0x464C5947; PRAGMA user_version = 6")
+        .expect("stamp format 6");
 }
 
 fn refused_intact(path: &Path) -> StoreError {
@@ -727,10 +785,10 @@ fn refused_intact(path: &Path) -> StoreError {
 }
 
 #[test]
-fn open_refuses_a_format_five_stamp_with_no_schema_objects() {
+fn open_refuses_a_format_six_stamp_with_no_schema_objects() {
     let dir = TempDir::new();
     let path = dir.db();
-    stamp_format_five(&path);
+    stamp_format_six(&path);
     assert_eq!(scalar(&raw(&path), "SELECT COUNT(*) FROM sqlite_schema"), 0);
     let error = refused_intact(&path);
     assert!(
@@ -741,7 +799,7 @@ fn open_refuses_a_format_five_stamp_with_no_schema_objects() {
 }
 
 #[test]
-fn open_refuses_a_format_five_store_missing_a_table() {
+fn open_refuses_a_format_six_store_missing_a_table() {
     let dir = TempDir::new();
     populate(&dir.db());
     let conn = raw(&dir.db());
@@ -762,7 +820,7 @@ fn open_refuses_a_format_five_store_missing_a_table() {
 }
 
 #[test]
-fn open_refuses_a_format_five_store_with_dropped_triggers() {
+fn open_refuses_a_format_six_store_with_dropped_triggers() {
     let dir = TempDir::new();
     populate(&dir.db());
     raw(&dir.db())
@@ -779,7 +837,7 @@ fn open_refuses_a_format_five_store_with_dropped_triggers() {
 }
 
 #[test]
-fn open_accepts_a_complete_format_five_store() {
+fn open_accepts_a_complete_format_six_store() {
     let dir = TempDir::new();
     populate(&dir.db());
     let names = schema_names(&raw(&dir.db()));
@@ -952,7 +1010,7 @@ fn insert_event(conn: &Connection) -> i64 {
 }
 
 #[test]
-fn vocabulary_retirements_guard_rejects_a_second_retirement() {
+fn vocabulary_guard_rejects_a_second_retirement() {
     let dir = TempDir::new();
     populate(&dir.db());
     let conn = raw(&dir.db());
@@ -961,6 +1019,28 @@ fn vocabulary_retirements_guard_rejects_a_second_retirement() {
     assert_eq!(
         aborted(&tx, &retire_kind_sql("draft", event_id)),
         "INVARIANT: kind already retired"
+    );
+}
+
+#[test]
+fn lease_kind_cannot_label_nodes_or_edges() {
+    let mut store = GraphStore::open_in_memory().expect("open");
+    store.add_kind(1, "node").expect("kind");
+    store.record_node(1, "a", "node", None).expect("node");
+    store.record_node(1, "b", "node", None).expect("node");
+    let node = store
+        .record_node(2, "a", "flygraph:lease", Some("label"))
+        .unwrap_err();
+    assert_eq!(
+        node.to_string(),
+        "INVARIANT: flygraph:lease cannot label a node or an edge"
+    );
+    let edge = store
+        .record_edge(2, "ab", "a", "b", "flygraph:lease")
+        .unwrap_err();
+    assert_eq!(
+        edge.to_string(),
+        "INVARIANT: flygraph:lease cannot label a node or an edge"
     );
 }
 
@@ -1244,17 +1324,7 @@ fn schema_enforces_foreign_keys() {
         foreign_keys(&conn, "vocabulary"),
         [("events".into(), "event_id".into(), "event_id".into())]
     );
-    assert_eq!(
-        foreign_keys(&conn, "vocabulary_retirements"),
-        [
-            ("events".into(), "event_id".into(), "event_id".into()),
-            ("vocabulary".into(), "kind".into(), "kind".into()),
-        ]
-    );
-    let row_keys = [
-        ("events".into(), "event_id".into(), "event_id".into()),
-        ("vocabulary".into(), "kind".into(), "kind".into()),
-    ];
+    let row_keys = [("events".into(), "event_id".into(), "event_id".into())];
     assert_eq!(foreign_keys(&conn, "nodes"), row_keys);
     assert_eq!(foreign_keys(&conn, "edges"), row_keys);
     assert_eq!(foreign_keys(&conn, "claims"), row_keys);
@@ -1450,4 +1520,33 @@ fn concurrent_readers_observe_committed_writes() {
     });
     let store = GraphStore::open(&path).expect("re-open");
     assert_eq!(store.active_nodes().expect("nodes").len(), WRITERS * 20);
+}
+
+#[test]
+fn retiring_an_unknown_node_is_refused() {
+    let mut store = GraphStore::open_in_memory().expect("open");
+    let missing = store
+        .record_node(1, "ghost", "flygraph:retired", None)
+        .unwrap_err();
+    assert_eq!(missing.to_string(), "NOT_FOUND: cannot retire unknown node");
+    store.add_kind(1, "node").expect("kind");
+    store.record_node(1, "a", "node", None).expect("node");
+    let claim = Uuid::new_v4();
+    store
+        .acquire_claim(1, "a", "alice", 100, claim)
+        .expect("claim");
+    store
+        .record_node(3, "a", "flygraph:retired", None)
+        .expect("retire");
+    store
+        .retire_claim(3, claim)
+        .expect("retire lease on a retired node");
+    store.record_node(4, "b", "node", None).expect("node b");
+    let expired = Uuid::new_v4();
+    store
+        .acquire_claim(4, "b", "bob", 5, expired)
+        .expect("short lease");
+    store
+        .retire_claim(6, expired)
+        .expect("retire expired lease");
 }
