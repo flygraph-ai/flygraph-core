@@ -78,9 +78,28 @@ jobs:
         run: |
           cargo check --locked --manifest-path fuzzer/Cargo.toml
           cargo fmt --check --manifest-path fuzzer/Cargo.toml
-          cargo clippy --all-targets --manifest-path fuzzer/Cargo.toml -- -D warnings
+          cargo clippy --locked --all-targets --manifest-path fuzzer/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path fuzzer/Cargo.toml
       - name: benches checks
         run: |
           cargo check --locked --manifest-path benches/Cargo.toml
           cargo fmt --check --manifest-path benches/Cargo.toml
           cargo clippy --all-targets --manifest-path benches/Cargo.toml -- -D warnings
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly
+        run: |
+          rustup toolchain install nightly --component rustfmt --component clippy
+          rustup default nightly
+          rustc --version
+          cargo --version
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: cargo fmt --check
+        run: cargo +nightly fmt --check --manifest-path fuzz/Cargo.toml
+      - name: cargo clippy
+        run: cargo +nightly clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
+      - name: smoke fuzz
+        run: cargo +nightly fuzz run graph_store_ops -- -max_total_time=15
