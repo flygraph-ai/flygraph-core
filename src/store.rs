@@ -11,11 +11,28 @@ const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x464C_5947;
 const USER_VERSION: i64 = 5;
 const STATEMENT_CACHE: usize = 64;
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 const WAL_ATTEMPTS: u32 = 500;
 const WAL_RETRY_PAUSE: Duration = Duration::from_millis(10);
+const WRITE_ATTEMPTS: u32 = 20;
+const WRITE_RETRY_PAUSE: Duration = Duration::from_millis(10);
+const REQUIRED_OBJECTS: i64 = 40;
 
 const READ_STAMP: &str = "SELECT (SELECT application_id FROM pragma_application_id), \
      (SELECT user_version FROM pragma_user_version), (SELECT COUNT(*) FROM sqlite_schema)";
+
+const READ_SCHEMA: &str = "SELECT COUNT(*) FROM sqlite_schema WHERE name IN (\
+     'events', 'vocabulary', 'vocabulary_retirements', 'nodes', 'edges', 'claims', \
+     'nodes_by_id', 'edges_by_id', 'edges_by_src', 'edges_by_dst', 'claims_by_node', \
+     'claims_by_event', 'vocabulary_by_event', 'vocabulary_retirements_by_event', \
+     'vocabulary_version', 'active_vocabulary', 'active_nodes', 'active_edges', \
+     'event_clock', 'unretired_leases', 'active_claims', \
+     'events_no_update', 'events_no_delete', 'vocabulary_no_update', 'vocabulary_no_delete', \
+     'vocabulary_retirements_no_update', 'vocabulary_retirements_no_delete', \
+     'nodes_no_update', 'nodes_no_delete', 'edges_no_update', 'edges_no_delete', \
+     'claims_no_update', 'claims_no_delete', 'events_guard', 'vocabulary_guard', \
+     'vocabulary_retirements_guard', 'nodes_guard', 'edges_guard', \
+     'claims_lease_guard', 'claims_retire_guard')";
 
 const INSERT_EVENT: &str = "INSERT INTO events (event_id, recorded_at) \
      VALUES ((SELECT MAX(event_id) FROM events) + 1, MAX((SELECT recorded_at FROM event_clock), ?1)) \
@@ -101,23 +118,29 @@ const SELECT_EVENTS_AFTER: &str = "WITH page AS (SELECT event_id, recorded_at FR
      FROM page p JOIN claims r ON r.event_id = p.event_id \
      ORDER BY 1 ASC, 4 DESC";
 
-const WITH_MATCHED_NODES: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
-     FROM nodes GROUP BY node_id HAVING SUM(kind = 'flygraph:retired') = 0";
-
-const AND_CARRIES: &str = " AND SUM(kind = ?) > 0";
-
-const AND_LACKS: &str = " AND SUM(kind = ?) = 0";
-
-const AND_UNCLAIMED: &str = " AND NOT EXISTS (SELECT 1 FROM unretired_leases \
-     WHERE node_id = nodes.node_id \
-     AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?))";
-
-const NEWEST_FIRST: &str = " ORDER BY newest DESC LIMIT ?) \
+const SELECT_NODES_BY_KINDS: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
+     FROM nodes GROUP BY node_id HAVING SUM(kind = 'flygraph:retired') = 0 \
+     AND (SELECT COUNT(*) FROM (SELECT DISTINCT value FROM json_each(?1)) \
+          WHERE value IN (SELECT kind FROM nodes AS carried WHERE carried.node_id = nodes.node_id)) \
+         = (SELECT COUNT(DISTINCT value) FROM json_each(?1)) \
+     AND NOT EXISTS (SELECT 1 FROM json_each(?2) \
+          WHERE value IN (SELECT kind FROM nodes AS carried WHERE carried.node_id = nodes.node_id)) \
+     ORDER BY newest DESC LIMIT ?3) \
      SELECT n.event_id, n.node_id, n.kind, n.value \
      FROM matched m JOIN active_nodes n ON n.node_id = m.node_id \
      ORDER BY n.event_id DESC";
 
-const OLDEST_FIRST: &str = " ORDER BY first ASC LIMIT ?) \
+const SELECT_UNCLAIMED_NODES: &str = "WITH matched AS (SELECT node_id, MIN(event_id) AS first, MAX(event_id) AS newest \
+     FROM nodes GROUP BY node_id HAVING SUM(kind = 'flygraph:retired') = 0 \
+     AND (SELECT COUNT(*) FROM (SELECT DISTINCT value FROM json_each(?1)) \
+          WHERE value IN (SELECT kind FROM nodes AS carried WHERE carried.node_id = nodes.node_id)) \
+         = (SELECT COUNT(DISTINCT value) FROM json_each(?1)) \
+     AND NOT EXISTS (SELECT 1 FROM json_each(?2) \
+          WHERE value IN (SELECT kind FROM nodes AS carried WHERE carried.node_id = nodes.node_id)) \
+     AND NOT EXISTS (SELECT 1 FROM unretired_leases \
+          WHERE node_id = nodes.node_id \
+          AND expires_at > MAX((SELECT recorded_at FROM event_clock), ?3)) \
+     ORDER BY first ASC LIMIT ?4) \
      SELECT n.event_id, n.node_id, n.kind, n.value \
      FROM matched m JOIN active_nodes n ON n.node_id = m.node_id \
      ORDER BY m.first ASC, n.event_id DESC";
@@ -217,8 +240,11 @@ impl GraphStore {
     }
 
     fn init(mut conn: Connection) -> Result<Self, StoreError> {
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(fail)?;
         let fresh = needs_schema(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(fail)?;
+        conn.pragma_update(None, "synchronous", "FULL")
             .map_err(fail)?;
         let journal_mode = enable_wal(&conn).map_err(fail)?;
         if journal_mode != "wal" && journal_mode != "memory" {
@@ -379,16 +405,14 @@ impl GraphStore {
         none_of: &[&str],
         limit: u32,
     ) -> Result<Vec<NodeRow>, StoreError> {
-        let sql = [
-            WITH_MATCHED_NODES,
-            &AND_CARRIES.repeat(all_of.len()),
-            &AND_LACKS.repeat(none_of.len()),
-            NEWEST_FIRST,
-        ]
-        .concat();
-        let mut params = kind_params(all_of, none_of);
-        params.push(&limit);
-        select(&self.conn, &sql, &params, node_row)
+        let all_json = json_array(all_of);
+        let none_json = json_array(none_of);
+        select(
+            &self.conn,
+            SELECT_NODES_BY_KINDS,
+            &[&all_json, &none_json, &limit],
+            node_row,
+        )
     }
 
     pub fn unclaimed_nodes(
@@ -398,18 +422,14 @@ impl GraphStore {
         now: i64,
         limit: u32,
     ) -> Result<Vec<NodeRow>, StoreError> {
-        let sql = [
-            WITH_MATCHED_NODES,
-            &AND_CARRIES.repeat(all_of.len()),
-            &AND_LACKS.repeat(none_of.len()),
-            AND_UNCLAIMED,
-            OLDEST_FIRST,
-        ]
-        .concat();
-        let mut params = kind_params(all_of, none_of);
-        params.push(&now);
-        params.push(&limit);
-        select(&self.conn, &sql, &params, node_row)
+        let all_json = json_array(all_of);
+        let none_json = json_array(none_of);
+        select(
+            &self.conn,
+            SELECT_UNCLAIMED_NODES,
+            &[&all_json, &none_json, &now, &limit],
+            node_row,
+        )
     }
 
     pub fn edges_from(&self, node_id: &str) -> Result<Vec<EdgeRow>, StoreError> {
@@ -448,19 +468,19 @@ impl GraphStore {
     fn append(
         &mut self,
         now: i64,
-        payload: impl FnOnce(&Connection, i64) -> rusqlite::Result<()>,
+        payload: impl Fn(&Connection, i64) -> rusqlite::Result<()>,
     ) -> Result<EventId, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(fail)?;
-        let event_id = tx
-            .prepare_cached(INSERT_EVENT)
-            .and_then(|mut statement| statement.query_row([now], |row| row.get(0)))
-            .map_err(fail)?;
-        payload(&tx, event_id).map_err(fail)?;
-        tx.commit().map_err(fail)?;
-        Ok(EventId(event_id))
+        let mut attempts = 0;
+        loop {
+            match write_once(&mut self.conn, now, &payload) {
+                Ok(event_id) => return Ok(EventId(event_id)),
+                Err(error) if attempts < WRITE_ATTEMPTS && locked(&error) => {
+                    attempts += 1;
+                    sleep(WRITE_RETRY_PAUSE);
+                }
+                Err(error) => return Err(fail(error)),
+            }
+        }
     }
 }
 
@@ -480,6 +500,27 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
     }
 }
 
+fn write_once(
+    conn: &mut Connection,
+    now: i64,
+    payload: &impl Fn(&Connection, i64) -> rusqlite::Result<()>,
+) -> rusqlite::Result<i64> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let event_id = tx
+        .prepare_cached(INSERT_EVENT)
+        .and_then(|mut statement| statement.query_row([now], |row| row.get(0)))?;
+    payload(&tx, event_id)?;
+    tx.commit()?;
+    Ok(event_id)
+}
+
+fn locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
 fn needs_schema(conn: &Connection) -> Result<bool, StoreError> {
     let stamp: (i64, i64, i64) = conn
         .query_row(READ_STAMP, [], |row| {
@@ -487,12 +528,26 @@ fn needs_schema(conn: &Connection) -> Result<bool, StoreError> {
         })
         .map_err(fail)?;
     match stamp {
-        (APPLICATION_ID, USER_VERSION, _) => Ok(false),
+        (APPLICATION_ID, USER_VERSION, objects) => intact(conn, objects),
         (0, 0, 0) => Ok(true),
         (application_id, user_version, objects) => Err(StoreError::Storage(format!(
             "STORAGE: not a flygraph store at format {USER_VERSION}: application_id \
              {application_id:#x}, user_version {user_version}, {objects} schema objects"
         ))),
+    }
+}
+
+fn intact(conn: &Connection, objects: i64) -> Result<bool, StoreError> {
+    let found: i64 = conn
+        .query_row(READ_SCHEMA, [], |row| row.get(0))
+        .map_err(fail)?;
+    if found == REQUIRED_OBJECTS {
+        Ok(false)
+    } else {
+        Err(StoreError::Storage(format!(
+            "STORAGE: flygraph store at format {USER_VERSION} is missing schema objects: \
+             found {found} of {REQUIRED_OBJECTS} required names among {objects} schema objects"
+        )))
     }
 }
 
@@ -511,12 +566,33 @@ fn select<T>(
     rows.collect::<rusqlite::Result<Vec<T>>>().map_err(fail)
 }
 
-fn kind_params<'a>(all_of: &'a [&'a str], none_of: &'a [&'a str]) -> Vec<&'a dyn ToSql> {
-    all_of
-        .iter()
-        .chain(none_of)
-        .map(|kind| kind as &dyn ToSql)
-        .collect()
+fn json_array(kinds: &[&str]) -> String {
+    let mut json = String::from("[");
+    for (index, kind) in kinds.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        push_json_string(&mut json, kind);
+    }
+    json.push(']');
+    json
+}
+
+fn push_json_string(json: &mut String, text: &str) {
+    json.push('"');
+    for ch in text.chars() {
+        push_json_char(json, ch);
+    }
+    json.push('"');
+}
+
+fn push_json_char(json: &mut String, ch: char) {
+    match ch {
+        '"' => json.push_str("\\\""),
+        '\\' => json.push_str("\\\\"),
+        c if c <= '\u{1f}' => json.push_str(&format!("\\u{:04x}", c as u32)),
+        c => json.push(c),
+    }
 }
 
 fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeRow> {
