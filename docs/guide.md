@@ -2,7 +2,7 @@
 
 This crate stores an append-only, event-sourced graph in SQLite.
 WAL mode creates `-wal` and `-shm` sidecar files beside the database file.
-Every behaviour below is an example that `cargo test` runs.
+Every behavior below is an example that `cargo test` runs.
 
 ## Technical Names and Technical Verbs
 
@@ -48,7 +48,7 @@ assert_eq!(
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
-`open` creates the file when it is missing and re-opens a store it wrote with every row as it was. A file that is not a store is refused and left as it is. A store of another format is refused and left as it is.
+`open` creates the file when it is missing and re-opens a store that it wrote with every row as it was. `open` rejects a file that is not a store and leaves the file as it is. `open` rejects a store of another format and leaves the store as it is.
 
 ```rust
 use flygraph_core::{EventId, GraphStore, StoreError, Uuid};
@@ -88,7 +88,7 @@ assert_eq!(std::fs::read_to_string(&notes).expect("read notes"), "not a store");
 
 ## Time
 
-Every write takes the current time and returns the id of the event it appended. The store keeps the latest time it has been given and never moves back. The unit is the caller's: use one unit for `now` and `expires_at`.
+Every write takes the current time and returns the ID of the event that it appended. The store keeps the latest time that it received and never moves back. The unit is the caller's: use one unit for `now` and `expires_at`.
 
 ```rust
 use flygraph_core::{EventId, GraphStore};
@@ -106,7 +106,7 @@ assert_eq!(store.last_recorded_at()?, 100);
 
 ## Vocabulary
 
-A kind must be in the vocabulary before a node or edge can use it, and a new store has only the seed kinds. Adding or retiring a kind raises the version by one. A kind is added once, and a retired kind cannot come back.
+Put a kind in the vocabulary before a node or an edge uses it. A new store has only the seed kinds. Adding or retiring a kind raises the version by one. The store adds a kind once. The store rejects a later add of a retired kind.
 
 ```rust
 use flygraph_core::GraphStore;
@@ -135,7 +135,7 @@ assert_eq!(again.to_string(), "INVARIANT: cannot re-add retired kind");
 
 Every name that starts with `flygraph:` belongs to the library.
 A new store holds two of them, `flygraph:retired` and `flygraph:lease`.
-Neither seed kind can be retired, and no name with the prefix can be added.
+The store rejects retirement of either seed kind. The store rejects addition of a name with the prefix.
 The prefix match is exact, so `flygraph` and `Flygraph:x` are ordinary names.
 The bare word `retired` is also ordinary: a row of that kind can carry a value and retires nothing.
 The seed kind `flygraph:lease` stays in the vocabulary for claims. A node or an edge cannot use that kind as a label.
@@ -238,7 +238,7 @@ assert_eq!(missing.to_string(), "NOT_FOUND: cannot retire unknown node");
 
 ## Edges
 
-An edge joins two existing nodes. The two endpoints of an edge id stay the same for every later write of that id. Retiring it means recording the kind `flygraph:retired` with the same two endpoints. A write that names a retired endpoint is refused. An edge whose endpoint has been retired is no longer active.
+An edge joins two existing nodes. The two endpoints of an edge ID stay the same for every later write of that ID. To retire the edge, record the kind `flygraph:retired` with the same two endpoints. The store rejects a write that names a retired endpoint. An edge is no longer active after the store retires an endpoint.
 
 ```rust
 use flygraph_core::{EdgeRow, GraphStore};
@@ -290,7 +290,7 @@ assert_eq!(after.to_string(), "INVARIANT: edge endpoint node is retired");
 
 ## Claims
 
-A claim is a lease on a node that the caller names with a fresh `Uuid`. A node holds one active lease at a time, and a lease is active until it is retired or the time reaches its `expires_at`.
+A claim is a lease on a node. The caller names the claim with a fresh `Uuid`. A node holds one active lease at a time. A lease stays active until the caller retires it or the time reaches its `expires_at`.
 
 ```rust
 use flygraph_core::{ClaimRow, GraphStore, StoreError, Uuid};
@@ -323,7 +323,7 @@ assert!(store.active_claims(160)?.is_empty());
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
-Once a lease has expired the node can be claimed again. `transfer_claim` replaces a live lease with a new one in a single event, for renewal or handover. `retire_claim` ends a lease early.
+After a lease expires, the caller can claim the node again. `transfer_claim` replaces a live lease with a new one in a single event, for renewal or handover. `retire_claim` ends a lease early.
 
 ```rust
 use flygraph_core::{GraphStore, Uuid};
@@ -355,7 +355,7 @@ assert_eq!(twice.to_string(), "INVARIANT: claim already retired");
 
 ## One node, edge or lease
 
-`active_node` returns the active rows of one node, `active_edge` one active edge, and `active_lease` the lease on a node at a time. An id the store does not hold is not an error: the read returns nothing. Retiring a node hides a live lease on that node from `active_lease` and `active_claims`. The lease row stays in the store, and `retire_claim` can still end it.
+`active_node` returns the active rows of one node, `active_edge` one active edge, and `active_lease` the lease on a node at a time. An ID that the store does not hold is not an error: the read returns nothing. Retiring a node hides a live lease on that node from `active_lease` and `active_claims`. The lease row stays in the store, and `retire_claim` can still end it.
 
 ```rust
 use flygraph_core::{GraphStore, Uuid};
@@ -515,7 +515,7 @@ assert_eq!(ids(&store.unclaimed_nodes(&["task"], &[], 10, u32::MAX)?), ["a", "b"
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
-## Neighbours
+## Neighbors
 
 `edges_from` returns the active edges that leave a node and `edges_to` the active edges that arrive at it, newest first.
 
@@ -555,7 +555,7 @@ assert!(store.edges_from("c")?.is_empty());
 
 ## History
 
-`node_history` returns every row ever written for a node, newest first, including the rows a later write replaced and the retirement. Each is a `Recorded` row: the row, the id of its event and the time of that event. `claim_history` returns every lease on a node and every tombstone the same way. A transfer writes its two rows in one event, and here the new lease comes before the tombstone of the old one.
+`node_history` returns every row ever written for a node, newest first, including the rows a later write replaced and the retirement. Each is a `Recorded` row: the row, the ID of its event and the time of that event. `claim_history` returns every lease on a node and every tombstone the same way. A transfer writes its two rows in one event, and here the new lease comes before the tombstone of the old one.
 
 ```rust
 use flygraph_core::{GraphStore, NodeRow, Recorded, Uuid};
@@ -617,7 +617,7 @@ assert!(store.claim_history("ghost")?.is_empty());
 
 ## Event log
 
-`events_after` returns the rows written after an event id, oldest first, each a `Change` with the time of its event. The limit counts events, and the rows of an event stay together. To read on, pass the id of the last event returned. Within a transfer the log lists the tombstone before the new lease, the reverse of `claim_history`.
+`events_after` returns the rows written after an event ID, oldest first, each a `Change` with the time of its event. The limit counts events, and the rows of an event stay together. To read on, pass the ID of the last event returned. Within a transfer the log lists the tombstone before the new lease, the reverse of `claim_history`.
 
 ```rust
 use flygraph_core::{Change, EventId, GraphStore, KindRow, Uuid};
@@ -730,7 +730,7 @@ assert_eq!(
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
-A read at `now` answers what a write at `now` will find. A lease that had run out by the time of the last event is not reported at an earlier `now`: its node reads as free, and a claim on it at that `now` succeeds and is recorded at the time of the last event.
+A read at `now` answers what a write at `now` will find. An earlier `now` does not report a lease that expired by the last event time. Its node reads as free, and a claim at that `now` succeeds at the last event time.
 
 ```rust
 use flygraph_core::{GraphStore, Uuid};
@@ -759,10 +759,11 @@ assert!(store.unclaimed_nodes(&[], &[], 12, u32::MAX)?.is_empty());
 
 ## Errors
 
-Every failure is a `StoreError` whose message starts with the name of its kind. A failed write appends nothing.
+Every failure is a `StoreError`. The message starts with the name of the error kind. A failed write appends nothing.
+`StoreError` and `Change` are `#[non_exhaustive]`. A `match` on `StoreError` or on `Change` must include a wildcard `_ =>` arm.
 
 ```rust
-use flygraph_core::{GraphStore, StoreError, Uuid};
+use flygraph_core::{Change, EventId, GraphStore, StoreError, Uuid};
 
 let mut store = GraphStore::open_in_memory()?;
 
@@ -771,6 +772,14 @@ assert_eq!(
     invariant,
     StoreError::InvariantViolation("INVARIANT: kind name is reserved".into())
 );
+let invariant_kind = match &invariant {
+    StoreError::InvariantViolation(_) => "INVARIANT",
+    StoreError::ClaimConflict(_) => "CONFLICT",
+    StoreError::NotFound(_) => "NOT_FOUND",
+    StoreError::Storage(_) => "STORAGE",
+    _ => "OTHER",
+};
+assert_eq!(invariant_kind, "INVARIANT");
 
 let not_found = store.retire_claim(1, Uuid::new_v4()).unwrap_err();
 assert_eq!(
@@ -784,6 +793,17 @@ assert_eq!(store.vocabulary()?.version, 1);
 let storage = GraphStore::open("/no/such/directory/graph.db").unwrap_err();
 assert!(matches!(storage, StoreError::Storage(_)));
 assert!(storage.to_string().starts_with("STORAGE:"));
+
+store.add_kind(1, "task")?;
+let page = store.events_after(EventId(0), 1)?;
+let change_kind = match &page[0].row {
+    Change::Kind(_) => "kind",
+    Change::Node(_) => "node",
+    Change::Edge(_) => "edge",
+    Change::Claim(_) => "claim",
+    _ => "other",
+};
+assert_eq!(change_kind, "kind");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -830,8 +850,8 @@ assert_eq!(later.to_string(), "INVARIANT: expires_at must be > recorded_at");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
-`cargo test` compares Lean traces with `tests/oracle/mod.rs`.
-Property tests compare the oracle with `GraphStore`.
+`cargo test` compares compiled Lean traces with `tests/oracle/mod.rs` and directly with `GraphStore`.
+Property tests also compare `tests/oracle/mod.rs` with `GraphStore`.
 
 ### Enforced by the library
 

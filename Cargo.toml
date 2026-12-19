@@ -1,6 +1,6 @@
 [package]
 name = "flygraph-core"
-version = "0.7.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A minimal, append-only, event-sourced graph over SQLite"
@@ -10,7 +10,7 @@ homepage = "https://flygraph.ai"
 readme = "README.md"
 keywords = ["graph", "sqlite", "event-sourcing", "append-only"]
 categories = ["database"]
-include = ["/Cargo.toml", "/LICENSE", "/README.md", "/docs/guide.md", "/src/**"]
+include = ["/Cargo.toml", "/LICENSE", "/README.md", "/CHANGELOG.md", "/docs/guide.md", "/src/**"]
 autobenches = false
 
 [dependencies]
