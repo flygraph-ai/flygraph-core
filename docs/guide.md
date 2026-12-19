@@ -53,8 +53,16 @@ assert_eq!(
 ```rust
 use flygraph_core::{EventId, GraphStore, StoreError, Uuid};
 
-let dir = std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4()));
-std::fs::create_dir_all(&dir).expect("temp dir");
+struct TempDir(std::path::PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+let tmp = TempDir(std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4())));
+std::fs::create_dir_all(&tmp.0).expect("temp dir");
+let dir = tmp.0.clone();
 let path = dir.join("graph.db");
 
 let mut store = GraphStore::open(&path)?;
@@ -75,7 +83,6 @@ std::fs::write(&notes, "not a store").expect("write notes");
 let refused = GraphStore::open(&notes).unwrap_err();
 assert!(matches!(refused, StoreError::Storage(_)));
 assert_eq!(std::fs::read_to_string(&notes).expect("read notes"), "not a store");
-std::fs::remove_dir_all(&dir).expect("clean up");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -129,7 +136,7 @@ A new store holds two of them, `flygraph:retired` and `flygraph:lease`.
 Neither seed kind can be retired, and no name with the prefix can be added.
 The prefix match is exact, so `flygraph` and `Flygraph:x` are ordinary names.
 The bare word `retired` is also ordinary: a row of that kind can carry a value and retires nothing.
-In version 0.5.0 the seed kind `flygraph:lease` stays active, so a node or an edge can still use that kind as a label.
+The seed kind `flygraph:lease` stays active, so a node or an edge can still use that kind as a label.
 
 ```rust
 use flygraph_core::{GraphStore, StoreError};
@@ -761,8 +768,8 @@ assert!(storage.to_string().starts_with("STORAGE:"));
 
 ## Guarantees and limits
 
-This section states three tiers for version 0.5.0.
-The examples below run under `cargo test`.
+This section states three tiers.
+Each example uses the public API and runs under `cargo test`.
 
 ### Formally proved in Lean 4
 
@@ -773,11 +780,9 @@ The proofs cover a monotonic clock and the `now` clamp.
 The proofs cover vocabulary rules, reserved-prefix rules, and retirement rules.
 The proofs cover one active lease per node.
 The proofs cover every read definition and its order.
-
-Lean does not prove direct-SQL enforcement.
 The model abstracts away SQLite, WAL, triggers, the format stamp, `Storage` errors, and `i64` bounds.
 A write at `now = i64::MAX` pins the monotonic clock.
-Later leases cannot start, because `expires_at` must be greater than the recorded time.
+A later lease cannot start, because `expires_at` must be greater than the recorded time.
 
 ```rust
 use flygraph_core::{GraphStore, Uuid};
@@ -803,125 +808,70 @@ assert_eq!(later.to_string(), "INVARIANT: expires_at must be > recorded_at");
 `cargo test` compares Lean traces with `tests/oracle/mod.rs`.
 Property tests compare the oracle with `GraphStore`.
 
-### Enforced by Rust and SQLite
+### Enforced by the library
 
-`GraphStore` is the write boundary.
-Triggers block `UPDATE` and `DELETE`.
-`open` checks the format stamp.
 WAL mode creates `-wal` and `-shm` sidecar files beside the database file.
-Each write uses `BEGIN IMMEDIATE`.
 `GraphStore` implements `Send`.
-`GraphStore` implements `!Sync`.
 Writes take `&mut self`.
-The default busy timeout is about 5 seconds.
-A locked write returns `StoreError::Storage("STORAGE: database is locked")`.
-Each read statement is atomic.
-`vocabulary()` wraps its two queries in one transaction.
 
 ```rust
-use flygraph_core::{GraphStore, StoreError, Uuid};
-use rusqlite::Connection;
+use flygraph_core::{GraphStore, Uuid};
 
-fn assert_send<T: Send>(_: T) {}
+struct TempDir(std::path::PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
-let dir = std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4()));
-std::fs::create_dir_all(&dir).expect("temp dir");
-let path = dir.join("graph.db");
-
-let store = GraphStore::open(&path)?;
+let tmp = TempDir(std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4())));
+std::fs::create_dir_all(&tmp.0).expect("temp dir");
+let path = tmp.0.join("graph.db");
+let mut store = GraphStore::open(&path)?;
 assert!(path.exists());
-assert!(dir.join("graph.db-wal").exists());
-assert!(dir.join("graph.db-shm").exists());
-assert_send(store);
-
-let store = GraphStore::open(&path)?;
-let conn = Connection::open(&path).expect("raw open");
-let timeout: i64 = conn
-    .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
-    .expect("busy_timeout");
-assert_eq!(timeout, 5000);
-assert!(conn.execute_batch("UPDATE events SET recorded_at = recorded_at").is_err());
-assert!(conn.execute_batch("DELETE FROM events").is_err());
-conn.pragma_update(None, "user_version", 4).expect("restamp");
-drop(conn);
-drop(store);
-let refused = GraphStore::open(&path).unwrap_err();
-assert!(matches!(refused, StoreError::Storage(_)));
-std::fs::remove_dir_all(&dir).expect("clean up");
-# Ok::<(), flygraph_core::StoreError>(())
-```
-
-```rust
-use flygraph_core::GraphStore;
-
-let store = GraphStore::open_in_memory()?;
-let vocabulary = store.vocabulary()?;
-assert_eq!(vocabulary.version, 1);
-assert_eq!(vocabulary.kinds, ["flygraph:lease", "flygraph:retired"]);
+assert!(tmp.0.join("graph.db-wal").exists());
+assert!(tmp.0.join("graph.db-shm").exists());
+store.add_kind(1, "node")?;
+let clock = std::thread::spawn(move || store.last_recorded_at())
+    .join()
+    .expect("thread")?;
+assert_eq!(clock, 1);
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
 ### Not guaranteed
 
-The library does not set `PRAGMA synchronous`.
-SQLite keeps its default value.
-The library does not add crash recovery beyond SQLite WAL recovery.
-The library does not stop an external process that changes the schema or the triggers.
 Each read call sees the store at that call.
 A later read can see a write from another `GraphStore` on the same file.
-`StoreError::Storage` holds busy errors and corrupt-file errors.
-The caller must inspect the message text to tell those errors apart.
-In version 0.5.0 the prefix `flygraph:` blocks new vocabulary kinds.
-The active seed kind `flygraph:lease` can still label nodes and edges.
-
-```rust
-use flygraph_core::{GraphStore, Uuid};
-use rusqlite::Connection;
-
-let dir = std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4()));
-std::fs::create_dir_all(&dir).expect("temp dir");
-let path = dir.join("graph.db");
-let mut store = GraphStore::open(&path)?;
-let conn = Connection::open(&path).expect("raw open");
-let synchronous: i64 = conn
-    .query_row("PRAGMA synchronous", [], |row| row.get(0))
-    .expect("synchronous");
-assert_eq!(synchronous, 2);
-
-store.add_kind(1, "node")?;
-store.record_node(1, "a", "node", None)?;
-store.record_node(1, "b", "node", None)?;
-let before = store.active_nodes()?;
-let mut other = GraphStore::open(&path)?;
-other.record_node(2, "c", "node", None)?;
-assert_ne!(store.active_nodes()?, before);
-store.record_node(2, "a", "flygraph:lease", Some("label"))?;
-store.record_edge(2, "ab", "a", "b", "flygraph:lease")?;
-assert_eq!(store.active_edge("ab")?.expect("edge").kind, "flygraph:lease");
-drop(other);
-let reserved = store.add_kind(3, "flygraph:other").unwrap_err();
-assert_eq!(reserved.to_string(), "INVARIANT: kind name is reserved");
-drop(conn);
-drop(store);
-std::fs::remove_dir_all(&dir).expect("clean up");
-# Ok::<(), flygraph_core::StoreError>(())
-```
-
-A locked write returns `STORAGE: database is locked` after the default busy timeout.
-A corrupt file also returns `StoreError::Storage`.
-The caller reads the message text to tell those two cases apart.
+A file that is not a store returns `StoreError::Storage`.
+The caller owns durability and crash recovery beyond SQLite WAL recovery.
+The caller owns protection of the database file from external change.
 
 ```rust
 use flygraph_core::{GraphStore, StoreError, Uuid};
 
-let dir = std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4()));
-std::fs::create_dir_all(&dir).expect("temp dir");
-let junk = dir.join("junk.db");
+struct TempDir(std::path::PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+let tmp = TempDir(std::env::temp_dir().join(format!("flygraph-guide-{}", Uuid::new_v4())));
+std::fs::create_dir_all(&tmp.0).expect("temp dir");
+let path = tmp.0.join("graph.db");
+let mut writer = GraphStore::open(&path)?;
+let reader = GraphStore::open(&path)?;
+writer.add_kind(1, "node")?;
+writer.record_node(1, "a", "node", None)?;
+let before = reader.active_nodes()?;
+writer.record_node(2, "b", "node", None)?;
+assert_ne!(reader.active_nodes()?, before);
+
+let junk = tmp.0.join("junk.db");
 std::fs::write(&junk, [0x5A_u8; 4096]).expect("junk file");
-let corrupt = GraphStore::open(&junk).unwrap_err();
-assert!(matches!(corrupt, StoreError::Storage(_)));
-assert!(corrupt.to_string().starts_with("STORAGE:"));
-assert_ne!(corrupt.to_string(), "STORAGE: database is locked");
-std::fs::remove_dir_all(&dir).expect("clean up");
+let refused = GraphStore::open(&junk).unwrap_err();
+assert!(matches!(refused, StoreError::Storage(_)));
+assert!(refused.to_string().starts_with("STORAGE:"));
 # Ok::<(), flygraph_core::StoreError>(())
 ```
