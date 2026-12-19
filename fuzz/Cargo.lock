@@ -181,7 +181,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flygraph-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "rusqlite",
  "uuid",
@@ -663,7 +663,6 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
- "getrandom",
  "js-sys",
  "wasm-bindgen",
 ]

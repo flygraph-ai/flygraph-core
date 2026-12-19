@@ -1,6 +1,6 @@
 [package]
 name = "flygraph-core"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A minimal, append-only, event-sourced graph over SQLite"
@@ -13,9 +13,10 @@ autobenches = false
 
 [dependencies]
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.29.3" }
 
 [dev-dependencies]
 proptest = "1.12.0"
 proptest-state-machine = "0.9.0"
+uuid = { version = "1.29.3", features = ["v4"] }
 

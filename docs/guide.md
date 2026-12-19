@@ -48,7 +48,7 @@ assert_eq!(
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
-`open` creates the file when it is missing and re-opens a store it wrote with every row as it was. A file that is not a store is refused and left as it is.
+`open` creates the file when it is missing and re-opens a store it wrote with every row as it was. A file that is not a store is refused and left as it is. A store of another format is refused and left as it is.
 
 ```rust
 use flygraph_core::{EventId, GraphStore, StoreError, Uuid};
@@ -94,7 +94,9 @@ Every write takes the current time and returns the id of the event it appended. 
 use flygraph_core::{EventId, GraphStore};
 
 let mut store = GraphStore::open_in_memory()?;
-assert_eq!(store.add_kind(100, "node")?, EventId(2));
+let added = store.add_kind(100, "node")?;
+assert_eq!(added, EventId(2));
+assert_eq!(added.to_string(), "2");
 assert_eq!(store.last_recorded_at()?, 100);
 
 assert_eq!(store.record_node(40, "a", "node", None)?, EventId(3));
@@ -236,7 +238,7 @@ assert_eq!(missing.to_string(), "NOT_FOUND: cannot retire unknown node");
 
 ## Edges
 
-An edge joins two existing nodes. Retiring it means recording the kind `flygraph:retired` with the same two endpoints. An edge whose endpoint has been retired is no longer active.
+An edge joins two existing nodes. The two endpoints of an edge id stay the same for every later write of that id. Retiring it means recording the kind `flygraph:retired` with the same two endpoints. A write that names a retired endpoint is refused. An edge whose endpoint has been retired is no longer active.
 
 ```rust
 use flygraph_core::{EdgeRow, GraphStore};
@@ -273,12 +275,16 @@ let dangling = store.record_edge(3, "ax", "a", "x", "link").unwrap_err();
 assert_eq!(dangling.to_string(), "NOT_FOUND: edge endpoint node does not exist");
 
 let reversed = store.record_edge(4, "ab", "b", "a", "flygraph:retired").unwrap_err();
-assert_eq!(reversed.to_string(), "INVARIANT: edge retirement endpoints mismatch");
+assert_eq!(reversed.to_string(), "INVARIANT: edge endpoints are immutable");
+let moved = store.record_edge(4, "ab", "b", "a", "link").unwrap_err();
+assert_eq!(moved.to_string(), "INVARIANT: edge endpoints are immutable");
 store.record_edge(4, "ab", "a", "b", "flygraph:retired")?;
 assert_eq!(store.active_edges()?.len(), 1);
 
 store.record_node(5, "c", "flygraph:retired", None)?;
 assert!(store.active_edges()?.is_empty());
+let after = store.record_edge(6, "ac", "a", "c", "link").unwrap_err();
+assert_eq!(after.to_string(), "INVARIANT: edge endpoint node is retired");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -349,7 +355,7 @@ assert_eq!(twice.to_string(), "INVARIANT: claim already retired");
 
 ## One node, edge or lease
 
-`active_node` returns the active rows of one node, `active_edge` one active edge, and `active_lease` the lease on a node at a time. An id the store does not hold is not an error: the read returns nothing. Retiring a node does not end a lease on it.
+`active_node` returns the active rows of one node, `active_edge` one active edge, and `active_lease` the lease on a node at a time. An id the store does not hold is not an error: the read returns nothing. Retiring a node hides a live lease on that node from `active_lease` and `active_claims`. The lease row stays in the store, and `retire_claim` can still end it.
 
 ```rust
 use flygraph_core::{GraphStore, Uuid};
@@ -388,7 +394,9 @@ assert_eq!(store.active_edge("ab")?, None);
 
 store.record_node(8, "a", "flygraph:retired", None)?;
 assert!(store.active_node("a")?.is_empty());
-assert_eq!(store.active_lease("a", 59)?.map(|lease| lease.claim_id), Some(claim));
+assert_eq!(store.active_lease("a", 59)?, None);
+assert!(store.active_claims(59)?.is_empty());
+store.retire_claim(9, claim)?;
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -533,13 +541,15 @@ assert_eq!(ids(&store.edges_to("b")?), ["cb", "ab"]);
 assert!(store.edges_to("a")?.is_empty());
 assert!(store.edges_from("ghost")?.is_empty());
 
-store.record_edge(5, "ab", "c", "b", "link")?;
-assert_eq!(ids(&store.edges_from("a")?), ["ac"]);
-assert_eq!(ids(&store.edges_from("c")?), ["ab", "cb"]);
+let moved = store.record_edge(5, "ab", "c", "b", "link").unwrap_err();
+assert_eq!(moved.to_string(), "INVARIANT: edge endpoints are immutable");
+assert_eq!(ids(&store.edges_from("a")?), ["ac", "ab"]);
+assert_eq!(ids(&store.edges_from("c")?), ["cb"]);
 
 store.record_node(6, "c", "flygraph:retired", None)?;
-assert!(store.edges_from("a")?.is_empty());
-assert!(store.edges_to("b")?.is_empty());
+assert_eq!(ids(&store.edges_from("a")?), ["ab"]);
+assert_eq!(ids(&store.edges_to("b")?), ["ab"]);
+assert!(store.edges_from("c")?.is_empty());
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -651,6 +661,7 @@ let written: Vec<_> = rest
         Change::Node(row) => (change.event_id, row.node_id.as_str()),
         Change::Edge(row) => (change.event_id, row.edge_id.as_str()),
         Change::Claim(row) => (change.event_id, row.kind.as_str()),
+        _ => unreachable!(),
     })
     .collect();
 assert_eq!(
@@ -791,6 +802,8 @@ The proofs cover vocabulary rules, reserved-prefix rules, and retirement rules.
 The proofs cover rejection of `flygraph:lease` as a node or edge kind.
 The proofs cover rejection of retiring a node the store does not hold.
 The proofs cover one active lease per node.
+The proofs cover advisory leases: a retired node has no active lease.
+The proofs cover immutable edge endpoints.
 The proofs cover every read definition and its order.
 The model abstracts away SQLite, WAL, triggers, the format stamp, `Storage` errors, and `i64` bounds.
 A write at `now = i64::MAX` pins the monotonic clock.

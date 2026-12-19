@@ -281,6 +281,7 @@ fn as_oracle_error(error: StoreError) -> oracle::StoreError {
         StoreError::ClaimConflict(m) => oracle::StoreError::ClaimConflict(m),
         StoreError::NotFound(m) => oracle::StoreError::NotFound(m),
         StoreError::Storage(m) => oracle::StoreError::Storage(m),
+        _ => oracle::StoreError::Storage(error.to_string()),
     }
 }
 
@@ -334,6 +335,7 @@ fn as_oracle_change(change: &Change) -> oracle::Change {
         Change::Node(row) => oracle::Change::Node(as_oracle_node(row)),
         Change::Edge(row) => oracle::Change::Edge(as_oracle_edge(row)),
         Change::Claim(row) => oracle::Change::Claim(as_oracle_claim(row)),
+        _ => unreachable!(),
     }
 }
 
@@ -1172,6 +1174,7 @@ fn hand_cases() -> Vec<HandCase> {
                 rel(0, node("a", "node", None)),
                 rel(0, edge("e", "a", "b", "link")),
                 rel(0, edge("e", "b", "a", "link")),
+                rel(0, edge("e", "a", "b", "link")),
                 rel(0, node("b", "node", None)),
                 rel(0, edge("e", "a", "b", "flygraph:retired")),
                 rel(0, edge("e", "a", "b", "ghost")),
