@@ -1,0 +1,235 @@
+name: Branch cleanup
+on:
+  pull_request:
+    types: [closed]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/branch-cleanup.yml'
+concurrency:
+  group: branch-cleanup
+  cancel-in-progress: false
+permissions:
+  contents: write
+  pull-requests: read
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete stale branches
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          API = "https://api.github.com"
+          TOKEN = os.environ["GITHUB_TOKEN"]
+          REPO = os.environ["REPO"]
+          EVENT_NAME = os.environ["EVENT_NAME"]
+          HEAD_REF = os.environ.get("HEAD_REF") or ""
+          HEAD_REPO = os.environ.get("HEAD_REPO") or ""
+          PR_MERGED = os.environ.get("PR_MERGED") or ""
+          DEFAULT_BRANCH = os.environ.get("DEFAULT_BRANCH") or "main"
+
+
+          def fail(message):
+              sys.stderr.write(message + "\n")
+              raise SystemExit(1)
+
+
+          def encode_branch(branch):
+              return urllib.parse.quote(branch, safe="/")
+
+
+          def request(method, url_or_path):
+              if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
+                  url = url_or_path
+              else:
+                  url = API + url_or_path
+              req = urllib.request.Request(url, method=method)
+              req.add_header("Authorization", "Bearer " + TOKEN)
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              req.add_header("User-Agent", "flygraph-core-branch-cleanup")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      body = resp.read().decode("utf-8")
+                      parsed = json.loads(body) if body else None
+                      return resp.status, parsed, dict(resp.headers)
+              except urllib.error.HTTPError as err:
+                  body = err.read().decode("utf-8")
+                  parsed = None
+                  if body:
+                      try:
+                          parsed = json.loads(body)
+                      except json.JSONDecodeError:
+                          parsed = {"message": body}
+                  return err.code, parsed, dict(err.headers)
+
+
+          def header_value(headers, name):
+              for key, value in headers.items():
+                  if key.lower() == name.lower():
+                      return value
+              return ""
+
+
+          def next_link(headers):
+              link = header_value(headers, "Link")
+              if not link:
+                  return None
+              for part in link.split(","):
+                  section = [item.strip() for item in part.split(";")]
+                  if len(section) < 2:
+                      continue
+                  url = section[0]
+                  if url.startswith("<") and url.endswith(">"):
+                      url = url[1:-1]
+                  if 'rel="next"' in section[1:]:
+                      return url
+              return None
+
+
+          def paginate(path):
+              items = []
+              url = API + path
+              if "per_page=" not in path:
+                  url += ("&" if "?" in path else "?") + "per_page=100"
+              while url:
+                  status, data, headers = request("GET", url)
+                  if status != 200 or not isinstance(data, list):
+                      fail("GET " + url + " failed: " + str(status) + " " + str(data))
+                  items.extend(data)
+                  url = next_link(headers)
+              return items
+
+
+          def message_of(data):
+              if isinstance(data, dict):
+                  return str(data.get("message") or "")
+              return str(data or "")
+
+
+          def open_pr_branches():
+              pulls = paginate("/repos/" + REPO + "/pulls?state=open")
+              names = set()
+              for pull in pulls:
+                  base = pull.get("base") or {}
+                  base_repo = (base.get("repo") or {}).get("full_name") or REPO
+                  if base_repo == REPO and base.get("ref"):
+                      names.add(base.get("ref"))
+                  head = pull.get("head") or {}
+                  head_repo = (head.get("repo") or {}).get("full_name") or ""
+                  if head_repo == REPO and head.get("ref"):
+                      names.add(head.get("ref"))
+              return names
+
+
+          def branch_info(branch):
+              status, data, _headers = request(
+                  "GET",
+                  "/repos/" + REPO + "/branches/" + encode_branch(branch),
+              )
+              if status == 404:
+                  return None
+              if status != 200 or not isinstance(data, dict):
+                  raise RuntimeError(
+                      "GET branch " + branch + " failed: " + str(status) + " " + str(data)
+                  )
+              return data
+
+
+          def delete_branch(branch):
+              status, data, _headers = request(
+                  "DELETE",
+                  "/repos/" + REPO + "/git/refs/heads/" + encode_branch(branch),
+              )
+              if status in (200, 204):
+                  print("deleted " + branch)
+                  return
+              message = message_of(data)
+              if status in (404, 422) and (
+                  status == 404 or "Reference does not exist" in message
+              ):
+                  print("already deleted " + branch)
+                  return
+              raise RuntimeError(
+                  "DELETE " + branch + " failed: " + str(status) + " " + message
+              )
+
+
+          def reserved(branch):
+              return branch == DEFAULT_BRANCH or branch == "main"
+
+
+          def maybe_delete(branch, open_names, require_cursor):
+              if not branch:
+                  print("skipped empty branch name")
+                  return
+              if require_cursor and not branch.startswith("cursor/"):
+                  print("skipped " + branch + " (not cursor/)")
+                  return
+              if reserved(branch):
+                  print("skipped " + branch + " (default or main)")
+                  return
+              if branch in open_names:
+                  print("skipped " + branch + " (open pull request)")
+                  return
+              info = branch_info(branch)
+              if info is None:
+                  print("already deleted " + branch)
+                  return
+              if info.get("protected"):
+                  print("skipped " + branch + " (protected)")
+                  return
+              delete_branch(branch)
+
+
+          def sweep():
+              branches = paginate("/repos/" + REPO + "/branches")
+              open_names = open_pr_branches()
+              failures = 0
+              for item in branches:
+                  name = item.get("name") or ""
+                  try:
+                      maybe_delete(name, open_names, True)
+                  except Exception as err:
+                      sys.stderr.write("failed " + name + ": " + str(err) + "\n")
+                      failures += 1
+              if failures:
+                  fail("sweep encountered " + str(failures) + " unexpected errors")
+
+
+          def cleanup_closed_pr():
+              if HEAD_REPO != REPO:
+                  print("skipped " + HEAD_REF + " (fork or missing head repository)")
+                  return
+              require_cursor = PR_MERGED.lower() != "true"
+              open_names = open_pr_branches()
+              try:
+                  maybe_delete(HEAD_REF, open_names, require_cursor)
+              except Exception as err:
+                  fail(str(err))
+
+
+          if EVENT_NAME == "pull_request":
+              cleanup_closed_pr()
+          elif EVENT_NAME in ("workflow_dispatch", "push"):
+              sweep()
+          else:
+              fail("unsupported event " + EVENT_NAME)
+          PY
