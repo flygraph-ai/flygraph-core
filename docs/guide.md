@@ -22,6 +22,7 @@ Use these names and verbs with one meaning.
 | Technical Verb | Meaning |
 |---|---|
 | open | Create a store or load a store that this library wrote |
+| open_existing | Load a store that already exists |
 | add | Put a new kind in the vocabulary |
 | retire | End a kind, a node, an edge, or a lease for good |
 | record | Append a node row or an edge row |
@@ -49,6 +50,7 @@ assert_eq!(
 ```
 
 `open` creates the file when it is missing and re-opens a store that it wrote with every row as it was. `open` rejects a file that is not a store and leaves the file as it is. `open` rejects a store of another format and leaves the store as it is.
+`open_existing` loads a store that already exists. `open_existing` does not create a file. A missing path is `StoreError::NotFound`. An empty file, a truncated file, a directory, or a file that is not a Format 7 store is `StoreError::Storage`. `open_existing` leaves a rejected path as it is and creates no sidecar files.
 
 ```rust
 use flygraph_core::{EventId, GraphStore, StoreError, Uuid};
@@ -83,6 +85,30 @@ std::fs::write(&notes, "not a store").expect("write notes");
 let refused = GraphStore::open(&notes).unwrap_err();
 assert!(matches!(refused, StoreError::Storage(_)));
 assert_eq!(std::fs::read_to_string(&notes).expect("read notes"), "not a store");
+
+let store = GraphStore::open_existing(&path)?;
+assert_eq!(store.events_after(EventId(0), u32::MAX)?, written);
+assert_eq!(store.active_nodes()?.len(), 1);
+drop(store);
+
+let missing = dir.join("missing.db");
+let absent = GraphStore::open_existing(&missing).unwrap_err();
+assert_eq!(
+    absent,
+    StoreError::NotFound("NOT_FOUND: database file does not exist".into())
+);
+assert!(!missing.exists());
+
+let empty = dir.join("empty.db");
+std::fs::write(&empty, []).expect("empty file");
+let blank = GraphStore::open_existing(&empty).unwrap_err();
+assert_eq!(
+    blank,
+    StoreError::Storage("STORAGE: database file is empty".into())
+);
+assert_eq!(std::fs::read(&empty).expect("read empty"), b"");
+assert!(!dir.join("empty.db-wal").exists());
+assert!(!dir.join("empty.db-shm").exists());
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
@@ -141,10 +167,12 @@ The bare word `retired` is also ordinary: a row of that kind can carry a value a
 The seed kind `flygraph:lease` stays in the vocabulary for claims. A node or an edge cannot use that kind as a label.
 
 ```rust
-use flygraph_core::{GraphStore, StoreError};
+use flygraph_core::{GraphStore, LEASE_KIND, RETIRED_KIND, StoreError};
 
 let mut store = GraphStore::open_in_memory()?;
-assert_eq!(store.vocabulary()?.kinds, ["flygraph:lease", "flygraph:retired"]);
+assert_eq!(RETIRED_KIND, "flygraph:retired");
+assert_eq!(LEASE_KIND, "flygraph:lease");
+assert_eq!(store.vocabulary()?.kinds, [LEASE_KIND, RETIRED_KIND]);
 
 for name in ["flygraph:anything", "flygraph:", "flygraph:retired"] {
     let reserved = store.add_kind(1, name).unwrap_err();
@@ -194,7 +222,7 @@ assert_eq!(store.active_edge("bc")?, None);
 
 ## Nodes
 
-A node carries one optional text value per kind, and the latest write for a kind wins. `active_nodes` returns rows newest first. Recording the kind `flygraph:retired` with no value retires the whole node for good. Retiring a node that the store does not hold is not found.
+A node carries one optional text value per kind, and the latest write for a kind wins. `active_nodes` returns rows newest first. Recording the kind `RETIRED_KIND` with no value retires the whole node for good. `retire_node` records that kind with no value. Retiring a node that the store does not hold is not found.
 
 ```rust
 use flygraph_core::{GraphStore, NodeRow};
@@ -226,19 +254,19 @@ assert_eq!(
 
 let valued = store.record_node(5, "a", "flygraph:retired", Some("bye")).unwrap_err();
 assert_eq!(valued.to_string(), "INVARIANT: node retirement value must be None");
-store.record_node(5, "a", "flygraph:retired", None)?;
+store.retire_node(5, "a")?;
 assert!(store.active_nodes()?.is_empty());
 
 let gone = store.record_node(6, "a", "node", None).unwrap_err();
 assert_eq!(gone.to_string(), "INVARIANT: node is permanently retired");
-let missing = store.record_node(6, "ghost", "flygraph:retired", None).unwrap_err();
+let missing = store.retire_node(6, "ghost").unwrap_err();
 assert_eq!(missing.to_string(), "NOT_FOUND: cannot retire unknown node");
 # Ok::<(), flygraph_core::StoreError>(())
 ```
 
 ## Edges
 
-An edge joins two existing nodes. The two endpoints of an edge ID stay the same for every later write of that ID. To retire the edge, record the kind `flygraph:retired` with the same two endpoints. The store rejects a write that names a retired endpoint. An edge is no longer active after the store retires an endpoint.
+An edge joins two existing nodes. The two endpoints of an edge ID stay the same for every later write of that ID. To retire the edge, record the kind `RETIRED_KIND` with the same two endpoints. `retire_edge` records that kind with those endpoints. The store rejects a write that names a retired endpoint. An edge is no longer active after the store retires an endpoint.
 
 ```rust
 use flygraph_core::{EdgeRow, GraphStore};
@@ -278,7 +306,7 @@ let reversed = store.record_edge(4, "ab", "b", "a", "flygraph:retired").unwrap_e
 assert_eq!(reversed.to_string(), "INVARIANT: edge endpoints are immutable");
 let moved = store.record_edge(4, "ab", "b", "a", "link").unwrap_err();
 assert_eq!(moved.to_string(), "INVARIANT: edge endpoints are immutable");
-store.record_edge(4, "ab", "a", "b", "flygraph:retired")?;
+store.retire_edge(4, "ab", "a", "b")?;
 assert_eq!(store.active_edges()?.len(), 1);
 
 store.record_node(5, "c", "flygraph:retired", None)?;

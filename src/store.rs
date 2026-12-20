@@ -5,8 +5,11 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use rusqlite::types::{ToSql, Type};
-use rusqlite::{Connection, ErrorCode, Row, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior};
 pub use uuid::Uuid;
+
+pub const RETIRED_KIND: &str = "flygraph:retired";
+pub const LEASE_KIND: &str = "flygraph:lease";
 
 const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x464C_5947;
@@ -259,6 +262,16 @@ impl GraphStore {
         Self::init(Connection::open_in_memory().map_err(fail)?, true, false)
     }
 
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        inspect_existing_path(path)?;
+        refuse_incomplete_header(path)?;
+        inspect_existing_path(path)?;
+        let wait_for_peer = sqlite_header(path);
+        let conn = open_existing_connection(path)?;
+        Self::init(conn, false, wait_for_peer)
+    }
+
     fn init(
         mut conn: Connection,
         allow_create: bool,
@@ -328,6 +341,20 @@ impl GraphStore {
                 &[&event_id, &edge_id, &src_node_id, &dst_node_id, &kind],
             )
         })
+    }
+
+    pub fn retire_node(&mut self, now: i64, node_id: &str) -> Result<EventId, StoreError> {
+        self.record_node(now, node_id, RETIRED_KIND, None)
+    }
+
+    pub fn retire_edge(
+        &mut self,
+        now: i64,
+        edge_id: &str,
+        src_node_id: &str,
+        dst_node_id: &str,
+    ) -> Result<EventId, StoreError> {
+        self.record_edge(now, edge_id, src_node_id, dst_node_id, RETIRED_KIND)
     }
 
     pub fn acquire_claim(
@@ -503,6 +530,56 @@ fn existing_nonempty(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_file() && meta.len() > 0)
         .unwrap_or(false)
+}
+
+fn missing_database() -> StoreError {
+    StoreError::NotFound("NOT_FOUND: database file does not exist".into())
+}
+
+fn inspect_existing_path(path: &Path) -> Result<(), StoreError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_database());
+        }
+        Err(error) => return Err(StoreError::Storage(format!("STORAGE: {error}"))),
+    };
+    if meta.is_dir() {
+        return Err(StoreError::Storage(
+            "STORAGE: database path is a directory".into(),
+        ));
+    }
+    if meta.is_file() && meta.len() == 0 {
+        return Err(StoreError::Storage(
+            "STORAGE: database file is empty".into(),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(StoreError::Storage(
+            "STORAGE: database path is not a file".into(),
+        ));
+    }
+    refuse_unwritable(path)
+}
+
+fn refuse_unwritable(path: &Path) -> Result<(), StoreError> {
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(missing_database()),
+        Err(error) => Err(StoreError::Storage(format!("STORAGE: {error}"))),
+    }
+}
+
+fn open_existing_connection(path: &Path) -> Result<Connection, StoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match Connection::open_with_flags(path, flags) {
+        Ok(conn) => Ok(conn),
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::CannotOpen) => {
+            inspect_existing_path(path)?;
+            Err(fail(error))
+        }
+        Err(error) => Err(fail(error)),
+    }
 }
 
 fn file_len(path: &Path) -> u64 {
@@ -839,6 +916,16 @@ mod live_pragmas {
         let dir = TempDir::new();
         let path = dir.db();
         let store = GraphStore::open(&path).expect("open");
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        assert_eq!(mode, "wal");
+        assert_eq!(pragma_i64(&store.conn, "foreign_keys"), 1);
+        assert_eq!(pragma_i64(&store.conn, "synchronous"), 2);
+        assert_eq!(pragma_i64(&store.conn, "busy_timeout"), 5000);
+        drop(store);
+        let store = GraphStore::open_existing(&path).expect("open_existing");
         let mode: String = store
             .conn
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
