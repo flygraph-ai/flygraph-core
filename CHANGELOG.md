@@ -4,6 +4,16 @@ All notable changes to `flygraph-core` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-20
+
+### Added
+- **`GraphStore::open_existing(path)`:** Opens an existing Format 7 store without creating a database file. A missing path returns `StoreError::NotFound`. An empty, truncated, corrupt, or non-Format-7 file returns `StoreError::Storage` and leaves the file unchanged, with no `-wal` or `-shm` sidecar files.
+- **Reserved kind constants and retirement helpers:** Exports `RETIRED_KIND` (`flygraph:retired`) and `LEASE_KIND` (`flygraph:lease`). Adds `GraphStore::retire_node` and `GraphStore::retire_edge` as thin wrappers over `record_node` and `record_edge`.
+
+### Compatibility
+- `GraphStore::open` and `GraphStore::open_in_memory` keep the `1.0.0` create-or-open behavior.
+- Store format stamp remains `7`.
+
 ## [1.0.0] - 2026-12-19
 
 First stable release of `flygraph-core` on SQLite store format 7 (`PRAGMA application_id = 0x464C5947`, `PRAGMA user_version = 7`).
